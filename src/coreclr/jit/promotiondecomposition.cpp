@@ -10,7 +10,7 @@
 //
 // 1. DecompositionStatementList
 //    - Collects statement trees during decomposition
-//    - Converts them to a single comma tree at the end
+//    - Emits separate statements for root stores and GT_COMMA for nested stores
 //
 // 2. DecompositionPlan
 //    - Plans the decomposition of block operations
@@ -42,6 +42,29 @@ public:
     {
         stmt->gtNext = m_head;
         m_head       = stmt;
+    }
+
+    Statement* ReplaceStatement(Compiler* comp, BasicBlock* block, Statement* stmt)
+    {
+        GenTree*   tree     = m_head;
+        Statement* lastStmt = stmt;
+        while ((tree != nullptr) && (tree->gtNext != nullptr))
+        {
+            GenTree*   next    = tree->gtNext;
+            Statement* newStmt = comp->fgNewStmtFromTree(tree);
+            comp->gtUpdateStmtSideEffects(newStmt);
+            comp->fgInsertStmtAfter(block, stmt, newStmt);
+            if (lastStmt == stmt)
+            {
+                lastStmt = newStmt;
+            }
+
+            tree = next;
+        }
+
+        stmt->SetRootNode(tree == nullptr ? comp->gtNewNothingNode() : tree);
+        m_head = nullptr;
+        return lastStmt;
     }
 
     GenTree* ToCommaTree(Compiler* comp)
@@ -1355,10 +1378,9 @@ const GenTree* Compiler::gtPeelFieldAddrs(const GenTree* addr) const
 //   Handle a store that may be between struct locals with replacements.
 //
 // Parameters:
-//   use  - The store's use
-//   user - The store's user
+//   use - The store's use
 //
-void ReplaceVisitor::HandleStructStore(GenTree** use, GenTree* user)
+void ReplaceVisitor::HandleStructStore(GenTree** use)
 {
     GenTree* store = *use;
 
@@ -1488,7 +1510,15 @@ void ReplaceVisitor::HandleStructStore(GenTree** use, GenTree* user)
 
         plan.Finalize(&result);
 
-        *use          = result.ToCommaTree(m_compiler);
+        if (use == m_currentStmt->GetRootNodePointer())
+        {
+            m_lastProcessedStmt = result.ReplaceStatement(m_compiler, m_currentBlock, m_currentStmt);
+        }
+        else
+        {
+            *use = result.ToCommaTree(m_compiler);
+        }
+
         m_madeChanges = true;
     }
     else

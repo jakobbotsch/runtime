@@ -2115,6 +2115,7 @@ void ReplaceVisitor::EndBlock()
 void ReplaceVisitor::StartStatement(Statement* stmt)
 {
     m_currentStmt       = stmt;
+    m_lastProcessedStmt = stmt;
     m_madeChanges       = false;
     m_mayHaveForwardSub = false;
 
@@ -2145,7 +2146,7 @@ Compiler::fgWalkResult ReplaceVisitor::PostOrderVisit(GenTree** use, GenTree* us
         if (tree->TypeIs(TYP_STRUCT))
         {
             // Struct stores can be decomposed directly into accesses of the replacements.
-            HandleStructStore(use, user);
+            HandleStructStore(use);
         }
         else if (tree->OperIsLocalStore())
         {
@@ -3225,7 +3226,7 @@ PhaseStatus Promotion::Run()
         DBEXEC(m_compiler->verbose, bb->dspBlockHeader());
         JITDUMP("\n");
 
-        for (Statement* stmt : bb->Statements())
+        for (Statement* stmt = bb->firstStmt(); stmt != nullptr;)
         {
             replacer.StartStatement(stmt);
 
@@ -3249,6 +3250,9 @@ PhaseStatus Promotion::Run()
                     m_compiler->fgRemoveStmt(bb, stmt->GetPrevStmt());
                 }
             }
+
+            // Skip generated statements already processed by decomposition.
+            stmt = replacer.GetLastProcessedStatement()->GetNextStmt();
         }
 
         replacer.EndBlock();
