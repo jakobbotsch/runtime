@@ -44,27 +44,20 @@ public:
         m_head       = stmt;
     }
 
-    Statement* ReplaceStatement(Compiler* comp, BasicBlock* block, Statement* stmt)
+    Statement* InsertBefore(Compiler* comp, BasicBlock* block, Statement* anchor, const DebugInfo& debugInfo)
     {
-        GenTree*   tree     = m_head;
-        Statement* lastStmt = stmt;
-        while ((tree != nullptr) && (tree->gtNext != nullptr))
+        while (m_head != nullptr)
         {
-            GenTree*   next    = tree->gtNext;
-            Statement* newStmt = comp->fgNewStmtFromTree(tree);
-            comp->gtUpdateStmtSideEffects(newStmt);
-            comp->fgInsertStmtAfter(block, stmt, newStmt);
-            if (lastStmt == stmt)
-            {
-                lastStmt = newStmt;
-            }
+            GenTree* tree = m_head;
+            m_head        = tree->gtNext;
 
-            tree = next;
+            Statement* newStmt = comp->fgNewStmtFromTree(tree, m_head == nullptr ? debugInfo : DebugInfo());
+            comp->gtUpdateStmtSideEffects(newStmt);
+            comp->fgInsertStmtBefore(block, anchor, newStmt);
+            anchor = newStmt;
         }
 
-        stmt->SetRootNode(tree == nullptr ? comp->gtNewNothingNode() : tree);
-        m_head = nullptr;
-        return lastStmt;
+        return anchor;
     }
 
     GenTree* ToCommaTree(Compiler* comp)
@@ -1512,7 +1505,17 @@ void ReplaceVisitor::HandleStructStore(GenTree** use)
 
         if (use == m_currentStmt->GetRootNodePointer())
         {
-            m_lastProcessedStmt = result.ReplaceStatement(m_compiler, m_currentBlock, m_currentStmt);
+            Statement* first =
+                result.InsertBefore(m_compiler, m_currentBlock, m_currentStmt, m_currentStmt->GetDebugInfo());
+            if (first == m_currentStmt)
+            {
+                *use = m_compiler->gtNewNothingNode();
+            }
+            else
+            {
+                m_compiler->fgRemoveStmt(m_currentBlock, m_currentStmt);
+                m_currentStmt = first;
+            }
         }
         else
         {

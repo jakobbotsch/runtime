@@ -2115,7 +2115,7 @@ void ReplaceVisitor::EndBlock()
 void ReplaceVisitor::StartStatement(Statement* stmt)
 {
     m_currentStmt       = stmt;
-    m_lastProcessedStmt = stmt;
+    m_nextStmt          = stmt->GetNextStmt();
     m_madeChanges       = false;
     m_mayHaveForwardSub = false;
 
@@ -2564,6 +2564,7 @@ bool ReplaceVisitor::ReplaceReturnedStructLocal(GenTreeOp* ret, GenTree** use, G
         GenTree*   store     = m_compiler->gtNewStoreLclVarNode(m_compiler->genReturnLocal, value);
         Statement* storeStmt = m_compiler->fgNewStmtFromTree(store);
         m_compiler->fgInsertStmtAfter(m_currentBlock, m_currentStmt, storeStmt);
+        m_nextStmt = storeStmt;
         DISPSTMT(storeStmt);
 
         ret->SetReturnValue(m_compiler->gtNewLclVarNode(m_compiler->genReturnLocal));
@@ -3233,6 +3234,7 @@ PhaseStatus Promotion::Run()
             DISPSTMT(stmt);
 
             replacer.WalkTree(stmt->GetRootNodePointer(), nullptr);
+            stmt = replacer.GetCurrentStatement();
 
             if (replacer.MadeChanges())
             {
@@ -3251,8 +3253,7 @@ PhaseStatus Promotion::Run()
                 }
             }
 
-            // Skip generated statements already processed by decomposition.
-            stmt = replacer.GetLastProcessedStatement()->GetNextStmt();
+            stmt = replacer.GetNextStatement();
         }
 
         replacer.EndBlock();

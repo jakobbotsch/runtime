@@ -246,7 +246,7 @@ class ReplaceVisitor : public GenTreeVisitor<ReplaceVisitor>
     bool               m_madeChanges       = false;
     bool               m_mayHaveForwardSub = false;
     Statement*         m_currentStmt       = nullptr;
-    Statement*         m_lastProcessedStmt = nullptr;
+    Statement*         m_nextStmt          = nullptr;
     BasicBlock*        m_currentBlock      = nullptr;
 
     FlowGraphDfsTree* m_dfsTree;
@@ -305,9 +305,14 @@ public:
     void EndBlock();
     void StartStatement(Statement* stmt);
 
-    Statement* GetLastProcessedStatement() const
+    Statement* GetCurrentStatement() const
     {
-        return m_lastProcessedStmt;
+        return m_currentStmt;
+    }
+
+    Statement* GetNextStatement() const
+    {
+        return m_nextStmt;
     }
 
     fgWalkResult PostOrderVisit(GenTree** use, GenTree* user);
