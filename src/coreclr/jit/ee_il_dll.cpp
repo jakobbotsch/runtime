@@ -1189,10 +1189,17 @@ void Compiler::eeAllocMem(AllocMemChunk& codeChunk,
     // Fake splitting implementation: place hot/cold code in contiguous section.
     if (JitConfig.JitFakeProcedureSplitting() && (coldCodeChunk != nullptr))
     {
+        AllocMemChunk& hotCodeChunk = chunks.BottomRef(0);
+        const UINT64   end          = static_cast<UINT64>(hotCodeChunk.size) + coldCodeChunk->size;
+        if (end > UINT32_MAX)
+        {
+            IMPL_LIMITATION("Hot and cold code exceed the maximum chunk size");
+        }
+
         // Keep offset into hot code in the block/blockRW pointers
-        coldCodeChunk->block   = (uint8_t*)(uintptr_t)chunks.BottomRef(0).size;
-        coldCodeChunk->blockRW = (uint8_t*)(uintptr_t)chunks.BottomRef(0).size;
-        chunks.BottomRef(0).size += coldCodeChunk->size;
+        coldCodeChunk->block   = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(hotCodeChunk.size));
+        coldCodeChunk->blockRW = coldCodeChunk->block;
+        hotCodeChunk.size      = static_cast<uint32_t>(end);
         // Remove cold chunk
         chunks.Pop();
         coldCodeChunkIndex = -1;
@@ -1219,14 +1226,19 @@ void Compiler::eeAllocMem(AllocMemChunk& codeChunk,
         else
         {
             // Increase size of the hot code chunk and store offset in data chunk
-            AllocMemChunk& codeChunk = chunks.BottomRef(0);
+            AllocMemChunk& hotCodeChunk = chunks.BottomRef(0);
+            AllocMemChunk& dataChunk    = dataChunks[i];
+            const UINT64   offset       = AlignUp(static_cast<UINT64>(hotCodeChunk.size), dataChunk.alignment);
+            const UINT64   end          = offset + dataChunk.size;
+            if (end > UINT32_MAX)
+            {
+                IMPL_LIMITATION("Hot code and adjacent data exceed the maximum chunk size");
+            }
 
-            codeChunk.size        = AlignUp(codeChunk.size, dataChunks[i].alignment);
-            dataChunks[i].block   = (uint8_t*)(uintptr_t)codeChunk.size;
-            dataChunks[i].blockRW = (uint8_t*)(uintptr_t)codeChunk.size;
-            codeChunk.size += dataChunks[i].size;
-
-            codeChunk.alignment = max(codeChunk.alignment, dataChunks[i].alignment);
+            dataChunk.block        = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(offset));
+            dataChunk.blockRW      = dataChunk.block;
+            hotCodeChunk.size      = static_cast<uint32_t>(end);
+            hotCodeChunk.alignment = max(hotCodeChunk.alignment, dataChunk.alignment);
         }
     }
 
