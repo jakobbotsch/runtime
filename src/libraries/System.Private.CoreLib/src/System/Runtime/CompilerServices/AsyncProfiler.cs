@@ -155,9 +155,11 @@ namespace System.Runtime.CompilerServices
             public ulong DispatcherId;
             public object? Context;
             public object? CurrentContinuation;
+            public ulong CurrentDiagnosticIP;
             public IAsyncStateMachineBox? LastContinuation;
             public ref nint ContinuationTable;
             public uint ContinuationIndex;
+            public bool HasCurrentDiagnosticIP;
             public bool CurrentContinuationCompleted;
             public bool CurrentContinuationResumes;
             public bool ReachedLastContinuation;
@@ -168,7 +170,9 @@ namespace System.Runtime.CompilerServices
             info.DispatcherId = 0;
             info.Context = null;
             info.CurrentContinuation = null;
+            info.CurrentDiagnosticIP = 0;
             info.LastContinuation = null;
+            info.HasCurrentDiagnosticIP = false;
             info.CurrentContinuationCompleted = false;
             info.CurrentContinuationResumes = false;
             info.ReachedLastContinuation = false;

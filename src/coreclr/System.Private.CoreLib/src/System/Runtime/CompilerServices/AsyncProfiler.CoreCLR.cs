@@ -95,10 +95,9 @@ namespace System.Runtime.CompilerServices
                     if (IsEnabled.ResumeRuntimeAsyncCallstackEvent(activeEventKeywords))
                     {
                         byte wrapperIndex = (byte)(info.AsyncProfilerInfo.ContinuationIndex & ContinuationWrapper.COUNT_MASK);
-                        if (info.AsyncProfilerInfo.CurrentContinuation != null)
+                        if (info.AsyncProfilerInfo.HasCurrentDiagnosticIP)
                         {
-                            Debug.Assert(info.AsyncProfilerInfo.CurrentContinuation is Continuation);
-                            AsyncCallstack.EmitResumeEvent(context, currentTimestamp, dispatcherId, wrapperIndex, Unsafe.As<Continuation>(info.AsyncProfilerInfo.CurrentContinuation));
+                            AsyncCallstack.EmitResumeEvent(context, currentTimestamp, dispatcherId, wrapperIndex, info.AsyncProfilerInfo.CurrentDiagnosticIP, info.NextContinuation);
                         }
                         else
                         {
@@ -550,8 +549,10 @@ namespace System.Runtime.CompilerServices
             private ref struct CaptureRuntimeAsyncCallstackState : ICaptureAsyncCallstack
             {
                 public Continuation? Continuation;
+                public ulong CurrentDiagnosticIP;
                 public ulong LastNativeIP;
                 public byte Count;
+                public bool HasCurrentDiagnosticIP;
 
                 public bool Capture(byte[] buffer, ref int index, out byte count)
                 {
@@ -584,6 +585,15 @@ namespace System.Runtime.CompilerServices
                 EmitAsyncCallstack(context, currentTimestamp, currentTimestamp - context.LastEventTimestamp, AsyncEventID.ResumeRuntimeAsyncCallstack, 0, dispatcherId, continuationIndex, ref state);
             }
 
+            public static void EmitResumeEvent(AsyncThreadContext context, long currentTimestamp, ulong dispatcherId, byte continuationIndex, ulong currentDiagnosticIP, Continuation? nextContinuation)
+            {
+                CaptureRuntimeAsyncCallstackState state = default;
+                state.CurrentDiagnosticIP = currentDiagnosticIP;
+                state.HasCurrentDiagnosticIP = true;
+                state.Continuation = nextContinuation;
+                EmitAsyncCallstack(context, currentTimestamp, currentTimestamp - context.LastEventTimestamp, AsyncEventID.ResumeRuntimeAsyncCallstack, 0, dispatcherId, continuationIndex, ref state);
+            }
+
             private static bool CaptureRuntimeAsyncCallstack(byte[] buffer, ref int index, ref CaptureRuntimeAsyncCallstackState state)
             {
                 if (index > buffer.Length)
@@ -591,7 +601,7 @@ namespace System.Runtime.CompilerServices
                     return false;
                 }
 
-                if (state.Continuation == null)
+                if (state.Continuation == null && !state.HasCurrentDiagnosticIP)
                 {
                     return true;
                 }
@@ -609,9 +619,19 @@ namespace System.Runtime.CompilerServices
                 ulong currentNativeIP = 0;
                 ulong previousNativeIP = state.LastNativeIP;
 
-                unsafe
+                if (state.HasCurrentDiagnosticIP)
                 {
-                    currentNativeIP = (ulong)state.Continuation.ResumeInfo->DiagnosticIP;
+                    currentNativeIP = state.CurrentDiagnosticIP;
+                    state.HasCurrentDiagnosticIP = false;
+                }
+                else
+                {
+                    unsafe
+                    {
+                        currentNativeIP = (ulong)state.Continuation!.ResumeInfo->DiagnosticIP;
+                    }
+
+                    state.Continuation = state.Continuation.Next;
                 }
 
                 int callstackSpanIndex = 0;
@@ -630,7 +650,6 @@ namespace System.Runtime.CompilerServices
 
                 state.Count++;
 
-                state.Continuation = state.Continuation.Next;
                 while (state.Count < maxAsyncCallstackFrames && state.Continuation != null)
                 {
                     previousNativeIP = currentNativeIP;

@@ -233,15 +233,14 @@ namespace System.Threading.Tasks
                 s_runtimeAsyncTaskTimestamps!;
         }
 
-        internal static void ReplaceOrAddRuntimeAsyncContinuationTimestamp(Continuation curContinuation, Continuation newContinuation)
+        internal static void SetRuntimeAsyncContinuationTimestamp(Continuation newContinuation, long timestamp)
         {
             var continuationTimestamps = GetOrCreateRuntimeAsyncContinuationTimestamps();
             lock (continuationTimestamps)
             {
-                if (continuationTimestamps.TryGetValue(curContinuation, out long timestampVal))
+                if (timestamp != 0)
                 {
-                    continuationTimestamps.Remove(curContinuation);
-                    continuationTimestamps[newContinuation] = timestampVal;
+                    continuationTimestamps[newContinuation] = timestamp;
                 }
                 else
                 {
@@ -265,20 +264,24 @@ namespace System.Threading.Tasks
             }
         }
 
-        internal static void RemoveRuntimeAsyncContinuationTimestamp(Continuation continuation)
+        internal static long RemoveRuntimeAsyncContinuationTimestamp(Continuation continuation)
         {
             var continuationTimestamps = s_runtimeAsyncContinuationTimestamps;
             if (continuationTimestamps is null)
-                return;
+                return 0;
 
             lock (continuationTimestamps)
             {
-                continuationTimestamps.Remove(continuation);
+                continuationTimestamps.Remove(continuation, out long timestamp);
+                return timestamp;
             }
         }
 
-        internal static void RemoveRuntimeAsyncContinuationChainTimestamps(Continuation continuation, uint count)
+        internal static void RemoveRuntimeAsyncContinuationChainTimestamps(Continuation? continuation, uint count)
         {
+            if (continuation is null || count == 0)
+                return;
+
             var continuationTimestamps = s_runtimeAsyncContinuationTimestamps;
             if (continuationTimestamps is null)
                 return;
@@ -294,18 +297,8 @@ namespace System.Threading.Tasks
             }
         }
 
-        internal static void UpdateRuntimeAsyncTaskTimestamp(Task task, Continuation timestampSource)
+        internal static void UpdateRuntimeAsyncTaskTimestamp(Task task, long timestamp)
         {
-            long timestamp = 0;
-            var continuationTimestamps = s_runtimeAsyncContinuationTimestamps;
-            if (continuationTimestamps != null)
-            {
-                lock (continuationTimestamps)
-                {
-                    continuationTimestamps.TryGetValue(timestampSource, out timestamp);
-                }
-            }
-
             if (timestamp == 0)
             {
                 timestamp = Stopwatch.GetTimestamp();
@@ -332,9 +325,12 @@ namespace System.Threading.Tasks
             }
         }
 
-        internal static void RemoveRuntimeAsyncTask(Task task, Continuation continuationChain)
+        internal static void RemoveRuntimeAsyncTask(Task task, Continuation? continuationChain)
         {
             RemoveRuntimeAsyncTask(task);
+
+            if (continuationChain is null)
+                return;
 
             Dictionary<object, long>? continuationTimestamps = s_runtimeAsyncContinuationTimestamps;
             if (continuationTimestamps is null)

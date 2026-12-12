@@ -1093,12 +1093,13 @@ namespace System.Runtime.CompilerServices
                 while (true)
                 {
                     Debug.Assert(asyncDispatcherInfo.NextContinuation != null);
-                    Continuation curContinuation = asyncDispatcherInfo.NextContinuation;
                     try
                     {
+                        Continuation curContinuation = asyncDispatcherInfo.NextContinuation;
                         Continuation? nextContinuation = curContinuation.Next;
                         asyncDispatcherInfo.NextContinuation = nextContinuation;
 
+                        long curContinuationTimestamp = RuntimeAsyncInstrumentationHelpers.TakeContinuationTimestamp(flags, curContinuation);
                         RuntimeAsyncInstrumentationHelpers.SyncPointCheck(ref asyncDispatcherInfo, flags, curContinuation);
 
                         Debug.Assert(awaitState.CurrentThread != null);
@@ -1109,14 +1110,15 @@ namespace System.Runtime.CompilerServices
 
                         ref byte resultLoc = ref nextContinuation != null ? ref nextContinuation.GetResultStorageOrNull() : ref GetResultStorage();
 
-                        RuntimeAsyncInstrumentationHelpers.ResumeRuntimeAsyncMethod(ref asyncDispatcherInfo, flags, curContinuation);
+                        RuntimeAsyncInstrumentationHelpers.ResumeRuntimeAsyncMethod(ref asyncDispatcherInfo, flags, curContinuationTimestamp);
                         Continuation? newContinuation = RuntimeAsyncInstrumentationHelpers.ResumeContinuation(ref asyncDispatcherInfo, flags, curContinuation, ref resultLoc);
+                        RuntimeAsyncInstrumentationHelpers.ClearCurrentContinuation(ref asyncDispatcherInfo, flags);
 
                         if (newContinuation != null)
                         {
                             newContinuation.Next = nextContinuation;
 
-                            RuntimeAsyncInstrumentationHelpers.AwaitSuspendedRuntimeAsyncContext(ref asyncDispatcherInfo, flags, curContinuation, newContinuation, awaitState.SentinelContinuation!.Next);
+                            RuntimeAsyncInstrumentationHelpers.AwaitSuspendedRuntimeAsyncContext(ref asyncDispatcherInfo, flags, curContinuationTimestamp, newContinuation, awaitState.SentinelContinuation!.Next);
                             InstrumentedHandleSuspended(flags, ref awaitState);
 
                             contexts.Pop(awaitState.CurrentThread!);
@@ -1125,15 +1127,18 @@ namespace System.Runtime.CompilerServices
                             return;
                         }
 
-                        RuntimeAsyncInstrumentationHelpers.CompleteRuntimeAsyncMethod(ref asyncDispatcherInfo, flags, curContinuation);
+                        RuntimeAsyncInstrumentationHelpers.CompleteRuntimeAsyncMethod(ref asyncDispatcherInfo, flags);
                     }
                     catch (Exception ex)
                     {
+                        RuntimeAsyncInstrumentationHelpers.ClearCurrentContinuation(ref asyncDispatcherInfo, flags);
+
                         uint unwindedFrames = 1; // Count current frame.
-                        Continuation? handlerContinuation = UnwindToPossibleHandler(asyncDispatcherInfo.NextContinuation, ex, ref unwindedFrames);
+                        Continuation? nextContinuation = asyncDispatcherInfo.NextContinuation;
+                        Continuation? handlerContinuation = UnwindToPossibleHandler(nextContinuation, ex, ref unwindedFrames);
                         if (handlerContinuation == null)
                         {
-                            RuntimeAsyncInstrumentationHelpers.UnwindRuntimeAsyncMethodUnhandledException(ref asyncDispatcherInfo, flags, ex, curContinuation, unwindedFrames);
+                            RuntimeAsyncInstrumentationHelpers.UnwindRuntimeAsyncMethodUnhandledException(ref asyncDispatcherInfo, flags, ex, nextContinuation, unwindedFrames);
 
                             // Tail of AsyncTaskMethodBuilderT.SetException
                             bool successfullySet = ex is OperationCanceledException oce ?
@@ -1152,7 +1157,7 @@ namespace System.Runtime.CompilerServices
                             return;
                         }
 
-                        RuntimeAsyncInstrumentationHelpers.UnwindRuntimeAsyncMethodHandledException(ref asyncDispatcherInfo, flags, curContinuation, unwindedFrames);
+                        RuntimeAsyncInstrumentationHelpers.UnwindRuntimeAsyncMethodHandledException(ref asyncDispatcherInfo, flags, nextContinuation, unwindedFrames);
 
                         handlerContinuation.SetException(ex);
                         asyncDispatcherInfo.NextContinuation = handlerContinuation;
@@ -1778,12 +1783,33 @@ namespace System.Runtime.CompilerServices
         internal static class RuntimeAsyncInstrumentationHelpers
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public static void SyncPointCheck(ref AsyncDispatcherInfo info, AsyncInstrumentation.Flags flags, Continuation curContinuation)
+            public static long TakeContinuationTimestamp(AsyncInstrumentation.Flags flags, Continuation curContinuation)
+            {
+                if (AsyncInstrumentation.IsEnabled.AsyncDebugger(flags))
+                {
+                    return AsyncDebugger.TakeContinuationTimestamp(curContinuation);
+                }
+
+                return 0;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public static unsafe void SyncPointCheck(ref AsyncDispatcherInfo info, AsyncInstrumentation.Flags flags, Continuation curContinuation)
             {
                 if (AsyncInstrumentation.IsEnabled.AsyncProfiler(flags))
                 {
-                    info.AsyncProfilerInfo.CurrentContinuation = curContinuation;
+                    info.AsyncProfilerInfo.CurrentDiagnosticIP = (ulong)curContinuation.ResumeInfo->DiagnosticIP;
+                    info.AsyncProfilerInfo.HasCurrentDiagnosticIP = true;
                     AsyncProfiler.SyncPoint.Check(ref info.AsyncProfilerInfo);
+                }
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public static void ClearCurrentContinuation(ref AsyncDispatcherInfo info, AsyncInstrumentation.Flags flags)
+            {
+                if (AsyncInstrumentation.IsEnabled.AsyncProfiler(flags))
+                {
+                    info.AsyncProfilerInfo.HasCurrentDiagnosticIP = false;
                 }
             }
 
@@ -1827,7 +1853,7 @@ namespace System.Runtime.CompilerServices
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public static void AwaitSuspendedRuntimeAsyncContext(ref AsyncDispatcherInfo info, AsyncInstrumentation.Flags flags, Continuation curContinuation, Continuation newContinuation, Continuation? nextContinuation)
+            public static void AwaitSuspendedRuntimeAsyncContext(ref AsyncDispatcherInfo info, AsyncInstrumentation.Flags flags, long curContinuationTimestamp, Continuation newContinuation, Continuation? nextContinuation)
             {
                 if (AsyncInstrumentation.IsEnabled.SuspendAsyncContext(flags))
                 {
@@ -1838,7 +1864,7 @@ namespace System.Runtime.CompilerServices
 
                     if (AsyncInstrumentation.IsEnabled.AsyncDebugger(flags))
                     {
-                        AsyncDebugger.SuspendAsyncContext(curContinuation, newContinuation);
+                        AsyncDebugger.SuspendAsyncContext(curContinuationTimestamp, newContinuation);
                     }
                 }
             }
@@ -1860,7 +1886,7 @@ namespace System.Runtime.CompilerServices
                 }
             }
 
-            public static void UnwindRuntimeAsyncMethodUnhandledException(ref AsyncDispatcherInfo info, AsyncInstrumentation.Flags flags, Exception ex, Continuation curContinuation, uint unwindedFrames)
+            public static void UnwindRuntimeAsyncMethodUnhandledException(ref AsyncDispatcherInfo info, AsyncInstrumentation.Flags flags, Exception ex, Continuation? nextContinuation, uint unwindedFrames)
             {
                 if (AsyncInstrumentation.IsEnabled.AsyncProfiler(flags))
                 {
@@ -1876,12 +1902,12 @@ namespace System.Runtime.CompilerServices
 
                     if (AsyncInstrumentation.IsEnabled.AsyncDebugger(flags))
                     {
-                        AsyncDebugger.AsyncMethodUnhandledException(info.CurrentTask, ex, curContinuation);
+                        AsyncDebugger.AsyncMethodUnhandledException(info.CurrentTask, ex, nextContinuation);
                     }
                 }
             }
 
-            public static void UnwindRuntimeAsyncMethodHandledException(ref AsyncDispatcherInfo info, AsyncInstrumentation.Flags flags, Continuation curContinuation, uint unwindedFrames)
+            public static void UnwindRuntimeAsyncMethodHandledException(ref AsyncDispatcherInfo info, AsyncInstrumentation.Flags flags, Continuation? nextContinuation, uint unwindedFrames)
             {
                 if (AsyncInstrumentation.IsEnabled.AsyncProfiler(flags))
                 {
@@ -1897,13 +1923,13 @@ namespace System.Runtime.CompilerServices
 
                     if (AsyncInstrumentation.IsEnabled.AsyncDebugger(flags))
                     {
-                        AsyncDebugger.AsyncMethodHandledException(curContinuation, unwindedFrames);
+                        AsyncDebugger.AsyncMethodHandledException(nextContinuation, unwindedFrames - 1);
                     }
                 }
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public static void ResumeRuntimeAsyncMethod(ref AsyncDispatcherInfo info, AsyncInstrumentation.Flags flags, Continuation curContinuation)
+            public static void ResumeRuntimeAsyncMethod(ref AsyncDispatcherInfo info, AsyncInstrumentation.Flags flags, long curContinuationTimestamp)
             {
                 if (AsyncInstrumentation.IsEnabled.ResumeAsyncMethod(flags))
                 {
@@ -1914,13 +1940,13 @@ namespace System.Runtime.CompilerServices
 
                     if (AsyncInstrumentation.IsEnabled.AsyncDebugger(flags))
                     {
-                        AsyncDebugger.ResumeAsyncMethod(ref info, curContinuation);
+                        AsyncDebugger.ResumeAsyncMethod(ref info, curContinuationTimestamp);
                     }
                 }
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public static void CompleteRuntimeAsyncMethod(ref AsyncDispatcherInfo info, AsyncInstrumentation.Flags flags, Continuation curContinuation)
+            public static void CompleteRuntimeAsyncMethod(ref AsyncDispatcherInfo info, AsyncInstrumentation.Flags flags)
             {
                 if (AsyncInstrumentation.IsEnabled.AsyncProfiler(flags))
                 {
@@ -1930,11 +1956,6 @@ namespace System.Runtime.CompilerServices
                     }
 
                     AsyncProfiler.ContinuationWrapper.IncrementIndex(ref info.AsyncProfilerInfo);
-                }
-
-                if (AsyncInstrumentation.IsEnabled.AsyncDebugger(flags) && AsyncInstrumentation.IsEnabled.CompleteAsyncMethod(flags))
-                {
-                    AsyncDebugger.CompleteAsyncMethod(curContinuation);
                 }
             }
 
@@ -1967,9 +1988,14 @@ namespace System.Runtime.CompilerServices
                 TplEventSource.Log.TraceSynchronousWorkBegin(task.Id, CausalitySynchronousWork.Execution);
             }
 
-            public static void SuspendAsyncContext(Continuation curContinuation, Continuation newContinuation)
+            public static long TakeContinuationTimestamp(Continuation curContinuation)
             {
-                Task.ReplaceOrAddRuntimeAsyncContinuationTimestamp(curContinuation, newContinuation);
+                return Task.RemoveRuntimeAsyncContinuationTimestamp(curContinuation);
+            }
+
+            public static void SuspendAsyncContext(long curContinuationTimestamp, Continuation newContinuation)
+            {
+                Task.SetRuntimeAsyncContinuationTimestamp(newContinuation, curContinuationTimestamp);
                 TplEventSource.Log.TraceSynchronousWorkEnd(CausalitySynchronousWork.Execution);
             }
 
@@ -1988,32 +2014,27 @@ namespace System.Runtime.CompilerServices
                 }
             }
 
-            public static void AsyncMethodUnhandledException(Task? task, Exception ex, Continuation curContinuation)
+            public static void AsyncMethodUnhandledException(Task? task, Exception ex, Continuation? nextContinuation)
             {
                 if (task != null)
                 {
-                    Task.RemoveRuntimeAsyncTask(task, curContinuation);
+                    Task.RemoveRuntimeAsyncTask(task, nextContinuation);
                     TplEventSource.Log.TraceOperationEnd(task.Id, ex is OperationCanceledException ? AsyncCausalityStatus.Canceled : AsyncCausalityStatus.Error);
                     TplEventSource.Log.TraceSynchronousWorkEnd(CausalitySynchronousWork.Execution);
                 }
             }
 
-            public static void AsyncMethodHandledException(Continuation curContinuation, uint unwindedFrames)
+            public static void AsyncMethodHandledException(Continuation? nextContinuation, uint unwindedFrames)
             {
-                Task.RemoveRuntimeAsyncContinuationChainTimestamps(curContinuation, unwindedFrames);
+                Task.RemoveRuntimeAsyncContinuationChainTimestamps(nextContinuation, unwindedFrames);
             }
 
-            public static void ResumeAsyncMethod(ref AsyncDispatcherInfo info, Continuation curContinuation)
+            public static void ResumeAsyncMethod(ref AsyncDispatcherInfo info, long curContinuationTimestamp)
             {
                 if (info.CurrentTask != null)
                 {
-                    Task.UpdateRuntimeAsyncTaskTimestamp(info.CurrentTask, curContinuation);
+                    Task.UpdateRuntimeAsyncTaskTimestamp(info.CurrentTask, curContinuationTimestamp);
                 }
-            }
-
-            public static void CompleteAsyncMethod(Continuation curContinuation)
-            {
-                Task.RemoveRuntimeAsyncContinuationTimestamp(curContinuation);
             }
 
             public static void HandleSuspended(Task task, Continuation? nextContinuation)

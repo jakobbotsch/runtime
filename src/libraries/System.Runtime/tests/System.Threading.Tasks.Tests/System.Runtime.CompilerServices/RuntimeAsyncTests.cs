@@ -204,12 +204,12 @@ namespace System.Threading.Tasks.Tests
         [System.Runtime.CompilerServices.RuntimeAsyncMethodGeneration(true)]
         static async Task FuncWithNestedDelays(List<long> observedTimestamps)
         {
-            var continuationTimestamps = (Dictionary<object, long>)s_continuationTimestampsField.GetValue(null);
+            var taskTimestamps = (Dictionary<int, long>)s_taskTimestampsField.GetValue(null);
 
             await Task.Delay(50);
-            lock (continuationTimestamps)
+            lock (taskTimestamps)
             {
-                foreach (long ts in continuationTimestamps.Values)
+                foreach (long ts in taskTimestamps.Values)
                     observedTimestamps.Add(ts);
             }
 
@@ -223,12 +223,12 @@ namespace System.Threading.Tasks.Tests
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         static async Task NestedDelay1(List<long> observedTimestamps)
         {
-            var continuationTimestamps = (Dictionary<object, long>)s_continuationTimestampsField.GetValue(null);
+            var taskTimestamps = (Dictionary<int, long>)s_taskTimestampsField.GetValue(null);
 
             await Task.Delay(50);
-            lock (continuationTimestamps)
+            lock (taskTimestamps)
             {
-                foreach (long ts in continuationTimestamps.Values)
+                foreach (long ts in taskTimestamps.Values)
                     observedTimestamps.Add(ts);
             }
         }
@@ -237,12 +237,12 @@ namespace System.Threading.Tasks.Tests
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         static async Task NestedDelay2(List<long> observedTimestamps)
         {
-            var continuationTimestamps = (Dictionary<object, long>)s_continuationTimestampsField.GetValue(null);
+            var taskTimestamps = (Dictionary<int, long>)s_taskTimestampsField.GetValue(null);
 
             await Task.Delay(50);
-            lock (continuationTimestamps)
+            lock (taskTimestamps)
             {
-                foreach (long ts in continuationTimestamps.Values)
+                foreach (long ts in taskTimestamps.Values)
                     observedTimestamps.Add(ts);
             }
         }
@@ -494,25 +494,34 @@ namespace System.Threading.Tasks.Tests
             {
                 AttachDebugger();
 
-                bool continuationTimestampObserved = false;
+                long observedTaskTimestamp = 0;
+                int observedContinuationTimestampCount = -1;
 
                 var tcs = new TaskCompletionSource();
-                Task inflight = FuncThatInspectsContinuationTimestamps(tcs, () =>
+                Task? inflight = null;
+                inflight = FuncThatInspectsContinuationTimestamps(tcs, () =>
                 {
-                    // This callback runs inside the resumed async method body, after
-                    // ResumeRuntimeAsyncMethod but before SuspendRuntimeAsyncContext/CompleteRuntimeAsyncMethod.
-                    // The continuation timestamp for the current continuation should still be in the dictionary.
+                    // Before Resume runs callback(), the in-flight continuation's timestamp is moved from
+                    // s_runtimeAsyncContinuationTimestamps to s_runtimeAsyncTaskTimestamps.
+                    // This avoids accessing the continuation instance after Resume, when it may have been reused.
+                    var taskTimestamps = (Dictionary<int, long>)s_taskTimestampsField.GetValue(null);
+                    lock (taskTimestamps)
+                    {
+                        taskTimestamps.TryGetValue(inflight!.Id, out observedTaskTimestamp);
+                    }
+
                     var continuationTimestamps = (Dictionary<object, long>)s_continuationTimestampsField.GetValue(null);
                     lock (continuationTimestamps)
                     {
-                        continuationTimestampObserved = continuationTimestamps.Count > 0;
+                        observedContinuationTimestampCount = continuationTimestamps.Count;
                     }
                 });
 
                 tcs.SetResult();
                 await inflight;
 
-                Assert.True(continuationTimestampObserved, "Expected continuation timestamp to be present during resumed method execution");
+                Assert.True(observedTaskTimestamp > 0, "Expected task timestamp to be present during resumed method execution");
+                Assert.Equal(0, observedContinuationTimestampCount);
 
                 DetachDebugger();
 
