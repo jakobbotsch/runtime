@@ -14,7 +14,6 @@ namespace System.Runtime.CompilerServices
         {
             internal object? Source;
             internal short Token;
-            internal delegate*<object, Action<object?>, object?, short, ValueTaskSourceOnCompletedFlags, void> OnCompletedValueTaskSource;
             private delegate*<object, short, ref byte, void> _getResult;
 
             public ValueTaskSourceContinuation()
@@ -38,7 +37,6 @@ namespace System.Runtime.CompilerServices
             {
                 Source = source;
                 Token = token;
-                OnCompletedValueTaskSource = &OnCompleted;
                 _getResult = &GetResult;
             }
 
@@ -46,11 +44,10 @@ namespace System.Runtime.CompilerServices
             {
                 Source = source;
                 Token = token;
-                OnCompletedValueTaskSource = &OnCompleted<T>;
                 _getResult = &GetResult<T>;
             }
 
-            private static void OnCompleted(object source, Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            internal static void OnCompleted(object source, Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             {
                 Debug.Assert(source is IValueTaskSource);
                 IValueTaskSource typedSource = Unsafe.As<object, IValueTaskSource>(ref source);
@@ -65,7 +62,7 @@ namespace System.Runtime.CompilerServices
                 typedSource.GetResult(token);
             }
 
-            private static void OnCompleted<T>(object source, Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            internal static void OnCompleted<T>(object source, Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             {
                 Debug.Assert(source is IValueTaskSource<T>);
                 IValueTaskSource<T> typedSource = Unsafe.As<object, IValueTaskSource<T>>(ref source);

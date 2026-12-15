@@ -30,8 +30,9 @@ namespace System.Runtime.CompilerServices
         public static unsafe void AwaitAwaiter<TAwaiter>(TAwaiter awaiter) where TAwaiter : INotifyCompletion
         {
             ref RuntimeAsyncAwaitState state = ref t_runtimeAsyncAwaitState;
-            Continuation? sentinelContinuation = state.SentinelContinuation ??= new Continuation();
+            Continuation sentinelContinuation = state.SentinelContinuation ??= new Continuation();
             state.StackState->Notifier = awaiter;
+            state.StackState->NotifierKind = NotifierKind.Notifier;
             state.CaptureContexts();
             AsyncSuspend(sentinelContinuation);
         }
@@ -43,9 +44,10 @@ namespace System.Runtime.CompilerServices
             where TAwaiter : INotifyCompletion
         {
             ref RuntimeAsyncAwaitState state = ref t_runtimeAsyncAwaitState;
-            Continuation? sentinelContinuation = state.SentinelContinuation ??= new Continuation();
-            state.StackState->AwaiterContinuation = &AwaiterOnCompletedFromContinuation<TAwaiter>;
-            state.StackState->AwaiterOffset = offset;
+            Continuation sentinelContinuation = state.SentinelContinuation ??= new Continuation();
+            state.StackState->NotifierCallback = (delegate*<Continuation, int, Action, void>)&AwaiterOnCompletedFromContinuation<TAwaiter>;
+            state.StackState->NotifierData = offset;
+            state.StackState->NotifierKind = NotifierKind.AwaiterContinuation;
             state.CaptureContexts();
             AsyncSuspend(sentinelContinuation);
         }
@@ -74,7 +76,7 @@ namespace System.Runtime.CompilerServices
         public static unsafe void UnsafeAwaitAwaiter<TAwaiter>(TAwaiter awaiter) where TAwaiter : ICriticalNotifyCompletion
         {
             ref RuntimeAsyncAwaitState state = ref t_runtimeAsyncAwaitState;
-            Continuation? sentinelContinuation = state.SentinelContinuation ??= new Continuation();
+            Continuation sentinelContinuation = state.SentinelContinuation ??= new Continuation();
 
             // We optimize specially for "await Task.Yield()" -- in the same
             // way that YieldAwaiter implements IStateMachineBoxAwareAwaiter
@@ -82,13 +84,14 @@ namespace System.Runtime.CompilerServices
             // for this case.
             if (typeof(TAwaiter) == typeof(YieldAwaitable.YieldAwaiter))
             {
-                state.StackState->CriticalNotifier = RuntimeAsyncYielder.Instance;
+                state.StackState->Notifier = RuntimeAsyncYielder.Instance;
             }
             else
             {
-                state.StackState->CriticalNotifier = awaiter;
+                state.StackState->Notifier = awaiter;
             }
 
+            state.StackState->NotifierKind = NotifierKind.CriticalNotifier;
             state.CaptureContexts();
             AsyncSuspend(sentinelContinuation);
         }
@@ -100,9 +103,10 @@ namespace System.Runtime.CompilerServices
             where TAwaiter : ICriticalNotifyCompletion
         {
             ref RuntimeAsyncAwaitState state = ref t_runtimeAsyncAwaitState;
-            Continuation? sentinelContinuation = state.SentinelContinuation ??= new Continuation();
-            state.StackState->AwaiterContinuation = &UnsafeAwaiterOnCompletedFromContinuation<TAwaiter>;
-            state.StackState->AwaiterOffset = offset;
+            Continuation sentinelContinuation = state.SentinelContinuation ??= new Continuation();
+            state.StackState->NotifierCallback = (delegate*<Continuation, int, Action, void>)&UnsafeAwaiterOnCompletedFromContinuation<TAwaiter>;
+            state.StackState->NotifierData = offset;
+            state.StackState->NotifierKind = NotifierKind.AwaiterContinuation;
             state.CaptureContexts();
             AsyncSuspend(sentinelContinuation);
         }
@@ -123,18 +127,12 @@ namespace System.Runtime.CompilerServices
         /// <param name="task">The task to await.</param>
         [Intrinsic]
         [BypassReadyToRun]
-        [MethodImpl(MethodImplOptions.Async)]
+        [MethodImpl(MethodImplOptions.Async | MethodImplOptions.AggressiveInlining)]
         [StackTraceHidden]
         public static T Await<T>(Task<T> task)
         {
-            if (!task.IsCompleted)
-            {
-                TailAwait();
-                return Suspend(task, ConfigureAwaitOptions.ContinueOnCapturedContext);
-            }
-
-            TaskAwaiter.ValidateEnd(task);
-            return task.ResultOnSuccess;
+            TailAwait();
+            return AwaitTask(task, ConfigureAwaitOptions.ContinueOnCapturedContext, transparent: false);
         }
 
         /// <summary>
@@ -143,18 +141,12 @@ namespace System.Runtime.CompilerServices
         /// <param name="task">The task to await.</param>
         [Intrinsic]
         [BypassReadyToRun]
-        [MethodImpl(MethodImplOptions.Async)]
+        [MethodImpl(MethodImplOptions.Async | MethodImplOptions.AggressiveInlining)]
         [StackTraceHidden]
         public static void Await(Task task)
         {
-            if (!task.IsCompleted)
-            {
-                TailAwait();
-                Suspend(task, ConfigureAwaitOptions.ContinueOnCapturedContext);
-                return;
-            }
-
-            TaskAwaiter.ValidateEnd(task);
+            TailAwait();
+            AwaitTask(task, ConfigureAwaitOptions.ContinueOnCapturedContext, transparent: false);
         }
 
         /// <summary>
@@ -164,37 +156,12 @@ namespace System.Runtime.CompilerServices
         /// <param name="task">The value task to await.</param>
         [Intrinsic]
         [BypassReadyToRun]
-        [MethodImpl(MethodImplOptions.Async)]
+        [MethodImpl(MethodImplOptions.Async | MethodImplOptions.AggressiveInlining)]
         [StackTraceHidden]
         public static T Await<T>(ValueTask<T> task)
         {
-            object? obj = task._obj;
-            if (obj == null)
-            {
-                return task._result!;
-            }
-
-            if (obj is Task<T> t)
-            {
-                if (t.IsCompleted)
-                {
-                    TaskAwaiter.ValidateEnd(t);
-                    return t.ResultOnSuccess;
-                }
-
-                TailAwait();
-                return Suspend(t, ConfigureAwaitOptions.ContinueOnCapturedContext);
-            }
-
-            Debug.Assert(obj is IValueTaskSource<T>);
-            IValueTaskSource<T> vts = Unsafe.As<object, IValueTaskSource<T>>(ref obj);
-            if (vts.GetStatus(task._token) == ValueTaskSourceStatus.Pending)
-            {
-                TailAwait();
-                return Suspend(vts, task._token, true);
-            }
-
-            return vts.GetResult(task._token);
+            TailAwait();
+            return AwaitValueTask(task, continueOnCapturedContext: true, transparent: false);
         }
 
         /// <summary>
@@ -203,39 +170,12 @@ namespace System.Runtime.CompilerServices
         /// <param name="task">The value task to await.</param>
         [Intrinsic]
         [BypassReadyToRun]
-        [MethodImpl(MethodImplOptions.Async)]
+        [MethodImpl(MethodImplOptions.Async | MethodImplOptions.AggressiveInlining)]
         [StackTraceHidden]
         public static void Await(ValueTask task)
         {
-            object? obj = task._obj;
-            if (obj == null)
-            {
-                return;
-            }
-
-            if (obj is Task t)
-            {
-                if (t.IsCompleted)
-                {
-                    TaskAwaiter.ValidateEnd(t);
-                    return;
-                }
-
-                TailAwait();
-                Suspend(t, ConfigureAwaitOptions.ContinueOnCapturedContext);
-                return;
-            }
-
-            Debug.Assert(obj is IValueTaskSource);
-            IValueTaskSource vts = Unsafe.As<object, IValueTaskSource>(ref obj);
-            if (vts.GetStatus(task._token) == ValueTaskSourceStatus.Pending)
-            {
-                TailAwait();
-                Suspend(vts, task._token, true);
-                return;
-            }
-
-            vts.GetResult(task._token);
+            TailAwait();
+            AwaitValueTask(task, continueOnCapturedContext: true, transparent: false);
         }
 
         /// <summary>
@@ -244,11 +184,25 @@ namespace System.Runtime.CompilerServices
         /// <param name="configuredAwaitable">The configured awaitable to await.</param>
         [Intrinsic]
         [BypassReadyToRun]
-        [MethodImpl(MethodImplOptions.Async)]
+        [MethodImpl(MethodImplOptions.Async | MethodImplOptions.AggressiveInlining)]
         [StackTraceHidden]
         public static void Await(ConfiguredTaskAwaitable configuredAwaitable)
         {
             ConfiguredTaskAwaitable.ConfiguredTaskAwaiter awaiter = configuredAwaitable.GetAwaiter();
+            if (HasCallerContinuation())
+            {
+                if (!awaiter.IsCompleted)
+                {
+                    NotifierKind kind = (awaiter.m_options & ConfigureAwaitOptions.ContinueOnCapturedContext) != 0
+                        ? NotifierKind.AwaitedTaskCaptureContext
+                        : NotifierKind.AwaitedTask;
+                    SuspendTask(awaiter.m_task, kind);
+                }
+
+                awaiter.GetResult();
+                return;
+            }
+
             if ((awaiter.m_options & ConfigureAwaitOptions.SuppressThrowing) != 0)
             {
                 TailAwait();
@@ -286,40 +240,13 @@ namespace System.Runtime.CompilerServices
         /// <param name="configuredAwaitable">The configured value task awaitable to await.</param>
         [Intrinsic]
         [BypassReadyToRun]
-        [MethodImpl(MethodImplOptions.Async)]
+        [MethodImpl(MethodImplOptions.Async | MethodImplOptions.AggressiveInlining)]
         [StackTraceHidden]
         public static void Await(ConfiguredValueTaskAwaitable configuredAwaitable)
         {
             ValueTask task = configuredAwaitable._value;
-            object? obj = task._obj;
-            if (obj == null)
-            {
-                return;
-            }
-
-            if (obj is Task t)
-            {
-                if (t.IsCompleted)
-                {
-                    TaskAwaiter.ValidateEnd(t);
-                    return;
-                }
-
-                TailAwait();
-                Suspend(t, task._continueOnCapturedContext ? ConfigureAwaitOptions.ContinueOnCapturedContext : ConfigureAwaitOptions.None);
-                return;
-            }
-
-            Debug.Assert(obj is IValueTaskSource);
-            IValueTaskSource vts = Unsafe.As<object, IValueTaskSource>(ref obj);
-            if (vts.GetStatus(task._token) == ValueTaskSourceStatus.Pending)
-            {
-                TailAwait();
-                Suspend(vts, task._token, task._continueOnCapturedContext);
-                return;
-            }
-
-            vts.GetResult(task._token);
+            TailAwait();
+            AwaitValueTask(task, task._continueOnCapturedContext, transparent: false);
         }
 
         /// <summary>
@@ -329,22 +256,13 @@ namespace System.Runtime.CompilerServices
         /// <param name="configuredAwaitable">The configured awaitable to await.</param>
         [Intrinsic]
         [BypassReadyToRun]
-        [MethodImpl(MethodImplOptions.Async)]
+        [MethodImpl(MethodImplOptions.Async | MethodImplOptions.AggressiveInlining)]
         [StackTraceHidden]
         public static T Await<T>(ConfiguredTaskAwaitable<T> configuredAwaitable)
         {
             ConfiguredTaskAwaitable<T>.ConfiguredTaskAwaiter awaiter = configuredAwaitable.GetAwaiter();
-            // For the T version of ConfiguredTaskAwaiter we do not need to
-            // support ConfigureAwaitOptions.SuppressThrowing, but we do need
-            // to support ForceYielding. That one gets folded into the
-            // awaiter's IsCompleted here.
-            if (!awaiter.IsCompleted)
-            {
-                TailAwait();
-                return Suspend(awaiter.m_task, awaiter.m_options);
-            }
-
-            return awaiter.GetResult();
+            TailAwait();
+            return AwaitTask(awaiter.m_task, awaiter.m_options, transparent: false);
         }
 
         /// <summary>
@@ -354,38 +272,13 @@ namespace System.Runtime.CompilerServices
         /// <param name="configuredAwaitable">The configured awaitable to await.</param>
         [Intrinsic]
         [BypassReadyToRun]
-        [MethodImpl(MethodImplOptions.Async)]
+        [MethodImpl(MethodImplOptions.Async | MethodImplOptions.AggressiveInlining)]
         [StackTraceHidden]
         public static T Await<T>(ConfiguredValueTaskAwaitable<T> configuredAwaitable)
         {
             ValueTask<T> task = configuredAwaitable._value;
-            object? obj = task._obj;
-            if (obj == null)
-            {
-                return task._result!;
-            }
-
-            if (obj is Task<T> t)
-            {
-                if (t.IsCompleted)
-                {
-                    TaskAwaiter.ValidateEnd(t);
-                    return t.ResultOnSuccess;
-                }
-
-                TailAwait();
-                return Suspend(t, task._continueOnCapturedContext ? ConfigureAwaitOptions.ContinueOnCapturedContext : ConfigureAwaitOptions.None);
-            }
-
-            Debug.Assert(obj is IValueTaskSource<T>);
-            IValueTaskSource<T> vts = Unsafe.As<object, IValueTaskSource<T>>(ref obj);
-            if (vts.GetStatus(task._token) == ValueTaskSourceStatus.Pending)
-            {
-                TailAwait();
-                return Suspend(vts, task._token, task._continueOnCapturedContext);
-            }
-
-            return vts.GetResult(task._token);
+            TailAwait();
+            return AwaitValueTask(task, task._continueOnCapturedContext, transparent: false);
         }
 #else
         public static void UnsafeAwaitAwaiter<TAwaiter>(TAwaiter awaiter) where TAwaiter : ICriticalNotifyCompletion { throw new PlatformNotSupportedException("Runtime Async is not supported on this platform."); }

@@ -2,9 +2,11 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using System;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Threading.Tasks.Sources;
 using Xunit;
 
 // The async version of a non-async method does not save and restore contexts of its own:
@@ -155,6 +157,143 @@ public class Async2AsyncVersionInline
         Assert.Equal(1, s_suspensions);
         Assert.Equal(42, result);
         Assert.Equal("ctx1", s_contextAfterAwait);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static async Task<int> AggressiveInliningAsync(TaskCompletionSource<int> tcs)
+    {
+        return await tcs.Task + 1;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Task<int> StartAggressiveInliningFromSync(TaskCompletionSource<int> tcs)
+    {
+        return AggressiveInliningAsync(tcs);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<int> StartAndAwaitAggressiveInliningFromAsync(TaskCompletionSource<int> tcs)
+    {
+        Task<int> pending = AggressiveInliningAsync(tcs);
+        return await pending;
+    }
+
+    [Fact]
+    public static async Task UnawaitedAggressiveInliningAsyncMethod()
+    {
+        var tcs1 = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<int> fromSync = StartAggressiveInliningFromSync(tcs1);
+        tcs1.SetResult(41);
+        Assert.Equal(42, await fromSync);
+
+        var tcs2 = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<int> fromAsync = StartAndAwaitAggressiveInliningFromAsync(tcs2);
+        tcs2.SetResult(99);
+        Assert.Equal(100, await fromAsync);
+    }
+
+    private sealed class ReusableValueTaskSource : IValueTaskSource<int>
+    {
+        private ManualResetValueTaskSourceCore<int> _core;
+
+        public ValueTask<int> Start()
+        {
+            _core.Reset();
+            return new ValueTask<int>(this, _core.Version);
+        }
+
+        public void Complete(int value) => _core.SetResult(value);
+        public int GetResult(short token) => _core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => _core.OnCompleted(continuation, state, token, flags);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ValueTask<int> ForwardPendingValueTask(ReusableValueTaskSource source) => source.Start();
+
+    [Fact]
+    public static async Task InlinedAsyncVersionForwardingPendingValueTaskRestoresContext()
+    {
+        var source = new ReusableValueTaskSource();
+        string observedContext = "";
+        int result = 0;
+
+        Task run = RunOn(s_syncContext1, async () =>
+        {
+            result = await ForwardPendingValueTask(source);
+            observedContext = CurrentContextName;
+        });
+
+        ThreadPool.QueueUserWorkItem(_ => source.Complete(77));
+        await run;
+
+        Assert.Equal(77, result);
+        Assert.Equal("ctx1", observedContext);
+    }
+
+    private sealed class QueuedTaskScheduler : TaskScheduler
+    {
+        protected override IEnumerable<Task>? GetScheduledTasks() => null;
+
+        protected override void QueueTask(Task task)
+        {
+            ThreadPool.QueueUserWorkItem(_ => TryExecuteTask(task));
+        }
+
+        protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task AwaitFaultedForceYieldSuppressThrowing(Task task)
+    {
+        await task.ConfigureAwait(ConfigureAwaitOptions.ForceYielding | ConfigureAwaitOptions.SuppressThrowing);
+    }
+
+    [Fact]
+    public static async Task InlinedTaskAwaitConfigureAwaitOptionsAndContexts()
+    {
+        var faultedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        faultedTcs.SetException(new InvalidOperationException("expected"));
+        await AwaitFaultedForceYieldSuppressThrowing(faultedTcs.Task);
+
+        string ctxTrue = "";
+        string ctxFalse = "";
+        var tcsTrue = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tcsFalse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reachedFalse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        Task syncCtxRun = RunOn(s_syncContext1, async () =>
+        {
+            await tcsTrue.Task.ConfigureAwait(true);
+            ctxTrue = CurrentContextName;
+            reachedFalse.SetResult();
+            await tcsFalse.Task.ConfigureAwait(false);
+            ctxFalse = CurrentContextName;
+        });
+
+        tcsTrue.SetResult();
+        await reachedFalse.Task;
+        ThreadPool.QueueUserWorkItem(_ => tcsFalse.SetResult());
+        await syncCtxRun;
+
+        Assert.Equal("ctx1", ctxTrue);
+        Assert.Equal("none", ctxFalse);
+
+        var scheduler = new QueuedTaskScheduler();
+        TaskScheduler? observedScheduler = null;
+        var schedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        Task schedRun = Task.Factory.StartNew(async () =>
+        {
+            await schedTcs.Task.ConfigureAwait(true);
+            observedScheduler = TaskScheduler.Current;
+        }, CancellationToken.None, TaskCreationOptions.None, scheduler).Unwrap();
+
+        schedTcs.SetResult();
+        await schedRun;
+
+        Assert.Same(scheduler, observedScheduler);
     }
 
     private static async Task RunOn(SynchronizationContext ctx, Func<Task> body)

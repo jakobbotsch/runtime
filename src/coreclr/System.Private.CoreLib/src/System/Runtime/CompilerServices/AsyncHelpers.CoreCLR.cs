@@ -209,6 +209,26 @@ namespace System.Runtime.CompilerServices
         [Intrinsic]
         private static void TailAwait() => throw new UnreachableException();
 
+        // The JIT folds this to true when inlined into an async caller that owns a continuation
+        // (not a tail-await callsite), and false otherwise.
+        [Intrinsic]
+        private static bool HasCallerContinuation() => false;
+
+        private enum NotifierKind : byte
+        {
+            None = 0,
+            ValueTaskSource,
+            ValueTaskSourceCaptureContext,
+            ValueTaskSourceTransparent,
+            AwaitedTask,
+            AwaitedTaskCaptureContext,
+            AwaitedTaskTransparent,
+            AwaiterContinuation,
+            CriticalNotifier,
+            TaskContinuation,
+            Notifier,
+        }
+
         // This is state used by suspension/resumption machinery and stored in
         // the two places that initiate runtime async chains: either a
         // task-returning thunk, or DispatchContinuations. A pointer to this
@@ -217,15 +237,11 @@ namespace System.Runtime.CompilerServices
         [NonVersionable]
         private ref struct RuntimeAsyncStackState
         {
-            // The following are the possible introducers of asynchrony into a chain of awaits.
-            // In other words - when we build a chain of continuations it would be logicaly attached
-            // to one of these notifiers.
-            public ICriticalNotifyCompletion? CriticalNotifier;
-            public INotifyCompletion? Notifier;
-            public ValueTaskSourceContinuation? ValueTaskSourceContinuation;
-            public RuntimeAsyncTaskContinuation? TaskContinuation;
-            public delegate*<Continuation, int, Action, void> AwaiterContinuation;
-            public int AwaiterOffset;
+            // The introducer of asynchrony into a chain of awaits, discriminated by NotifierKind.
+            public object? Notifier;
+            public void* NotifierCallback;
+            public int NotifierData;
+            public NotifierKind NotifierKind;
 
             // When we suspend in the leaf, the contexts are captured into these fields.
             public ExecutionContext? LeafExecutionContext;
@@ -268,8 +284,7 @@ namespace System.Runtime.CompilerServices
             [NonVersionable]
             public void Push(RuntimeAsyncStackState* stackState)
             {
-                stackState->AwaiterContinuation = null;
-                stackState->AwaiterOffset = 0;
+                stackState->NotifierKind = NotifierKind.None;
                 stackState->Next = StackState;
                 StackState = stackState;
                 CurrentThread ??= Thread.CurrentThread;
@@ -394,7 +409,8 @@ namespace System.Runtime.CompilerServices
             }
 
             sentinelContinuation.Next = taskCont;
-            state.StackState->TaskContinuation = taskCont;
+            state.StackState->Notifier = taskCont;
+            state.StackState->NotifierKind = NotifierKind.TaskContinuation;
 
             state.CaptureContexts();
             AsyncSuspend(taskCont);
@@ -430,11 +446,39 @@ namespace System.Runtime.CompilerServices
             }
 
             sentinelContinuation.Next = taskCont;
-            state.StackState->TaskContinuation = taskCont;
+            state.StackState->Notifier = taskCont;
+            state.StackState->NotifierKind = NotifierKind.TaskContinuation;
 
             state.CaptureContexts();
             AsyncSuspend(taskCont);
             return default!;
+        }
+
+        private static ValueTaskSourceContinuation RentValueTaskSourceContinuation(ref RuntimeAsyncAwaitState state)
+        {
+            ValueTaskSourceContinuation? vtsCont = state.CachedValueTaskSourceContinuation;
+            if (vtsCont is not null)
+            {
+                state.CachedValueTaskSourceContinuation = null;
+                return vtsCont;
+            }
+
+            return new ValueTaskSourceContinuation();
+        }
+
+        private static unsafe void SetValueTaskSourceSuspensionState(
+            ref RuntimeAsyncAwaitState state,
+            object source,
+            short token,
+            NotifierKind kind,
+            delegate*<object, Action<object?>, object?, short, ValueTaskSourceOnCompletedFlags, void> onCompleted)
+        {
+            RuntimeAsyncStackState* stackState = state.StackState;
+            stackState->Notifier = source;
+            stackState->NotifierCallback = onCompleted;
+            stackState->NotifierData = token;
+            stackState->NotifierKind = kind;
+            state.CaptureContexts();
         }
 
         [Intrinsic]
@@ -443,23 +487,11 @@ namespace System.Runtime.CompilerServices
         private static unsafe void TransparentSuspend(IValueTaskSource source, short token)
         {
             ref RuntimeAsyncAwaitState state = ref t_runtimeAsyncAwaitState;
-            Continuation? sentinelContinuation = state.SentinelContinuation ??= new Continuation();
-
-            ValueTaskSourceContinuation? vtsCont = state.CachedValueTaskSourceContinuation;
-            if (vtsCont != null)
-            {
-                state.CachedValueTaskSourceContinuation = null;
-            }
-            else
-            {
-                vtsCont = new ValueTaskSourceContinuation();
-            }
-
+            Continuation sentinelContinuation = state.SentinelContinuation ??= new Continuation();
+            ValueTaskSourceContinuation vtsCont = RentValueTaskSourceContinuation(ref state);
             vtsCont.Initialize(source, token);
-
             sentinelContinuation.Next = vtsCont;
-            state.StackState->ValueTaskSourceContinuation = vtsCont;
-            state.CaptureContexts();
+            SetValueTaskSourceSuspensionState(ref state, source, token, NotifierKind.ValueTaskSourceTransparent, &ValueTaskSourceContinuation.OnCompleted);
             AsyncSuspend(vtsCont);
         }
 
@@ -469,35 +501,12 @@ namespace System.Runtime.CompilerServices
         private static unsafe void Suspend(IValueTaskSource source, short token, bool continueOnCapturedContext)
         {
             ref RuntimeAsyncAwaitState state = ref t_runtimeAsyncAwaitState;
-            Continuation? sentinelContinuation = state.SentinelContinuation ??= new Continuation();
-
-            ValueTaskSourceContinuation? vtsCont = state.CachedValueTaskSourceContinuation;
-            if (vtsCont != null)
-            {
-                state.CachedValueTaskSourceContinuation = null;
-            }
-            else
-            {
-                vtsCont = new ValueTaskSourceContinuation();
-            }
-
+            Continuation sentinelContinuation = state.SentinelContinuation ??= new Continuation();
+            ValueTaskSourceContinuation vtsCont = RentValueTaskSourceContinuation(ref state);
             vtsCont.Initialize(source, token);
-
-            if (continueOnCapturedContext)
-            {
-                // We only need to capture flags.
-                // If needed, VTS will use the scheduling context captured in the "state".
-                CaptureContinuationContextFlags(ref vtsCont.Flags, state.CurrentThread!);
-            }
-            else
-            {
-                vtsCont.Flags |= ContinuationFlags.ContinueOnThreadPool;
-            }
-
             sentinelContinuation.Next = vtsCont;
-            state.StackState->ValueTaskSourceContinuation = vtsCont;
-
-            state.CaptureContexts();
+            NotifierKind kind = continueOnCapturedContext ? NotifierKind.ValueTaskSourceCaptureContext : NotifierKind.ValueTaskSource;
+            SetValueTaskSourceSuspensionState(ref state, source, token, kind, &ValueTaskSourceContinuation.OnCompleted);
             AsyncSuspend(vtsCont);
         }
 
@@ -507,23 +516,11 @@ namespace System.Runtime.CompilerServices
         private static unsafe T TransparentSuspend<T>(IValueTaskSource<T> source, short token)
         {
             ref RuntimeAsyncAwaitState state = ref t_runtimeAsyncAwaitState;
-            Continuation? sentinelContinuation = state.SentinelContinuation ??= new Continuation();
-
-            ValueTaskSourceContinuation? vtsCont = state.CachedValueTaskSourceContinuation;
-            if (vtsCont != null)
-            {
-                state.CachedValueTaskSourceContinuation = null;
-            }
-            else
-            {
-                vtsCont = new ValueTaskSourceContinuation();
-            }
-
+            Continuation sentinelContinuation = state.SentinelContinuation ??= new Continuation();
+            ValueTaskSourceContinuation vtsCont = RentValueTaskSourceContinuation(ref state);
             vtsCont.Initialize<T>(source, token);
-
             sentinelContinuation.Next = vtsCont;
-            state.StackState->ValueTaskSourceContinuation = vtsCont;
-            state.CaptureContexts();
+            SetValueTaskSourceSuspensionState(ref state, source, token, NotifierKind.ValueTaskSourceTransparent, &ValueTaskSourceContinuation.OnCompleted<T>);
             AsyncSuspend(vtsCont);
             return default!;
         }
@@ -534,35 +531,12 @@ namespace System.Runtime.CompilerServices
         private static unsafe T Suspend<T>(IValueTaskSource<T> source, short token, bool continueOnCapturedContext)
         {
             ref RuntimeAsyncAwaitState state = ref t_runtimeAsyncAwaitState;
-            Continuation? sentinelContinuation = state.SentinelContinuation ??= new Continuation();
-
-            ValueTaskSourceContinuation? vtsCont = state.CachedValueTaskSourceContinuation;
-            if (vtsCont != null)
-            {
-                state.CachedValueTaskSourceContinuation = null;
-            }
-            else
-            {
-                vtsCont = new ValueTaskSourceContinuation();
-            }
-
+            Continuation sentinelContinuation = state.SentinelContinuation ??= new Continuation();
+            ValueTaskSourceContinuation vtsCont = RentValueTaskSourceContinuation(ref state);
             vtsCont.Initialize<T>(source, token);
-
-            if (continueOnCapturedContext)
-            {
-                // We only need to capture flags.
-                // If needed, VTS will use the scheduling context captured in the "state".
-                CaptureContinuationContextFlags(ref vtsCont.Flags, state.CurrentThread!);
-            }
-            else
-            {
-                vtsCont.Flags |= ContinuationFlags.ContinueOnThreadPool;
-            }
-
             sentinelContinuation.Next = vtsCont;
-            state.StackState->ValueTaskSourceContinuation = vtsCont;
-
-            state.CaptureContexts();
+            NotifierKind kind = continueOnCapturedContext ? NotifierKind.ValueTaskSourceCaptureContext : NotifierKind.ValueTaskSource;
+            SetValueTaskSourceSuspensionState(ref state, source, token, kind, &ValueTaskSourceContinuation.OnCompleted<T>);
             AsyncSuspend(vtsCont);
             return default!;
         }
@@ -592,7 +566,8 @@ namespace System.Runtime.CompilerServices
             taskCont.Initialize(task);
 
             sentinelContinuation.Next = taskCont;
-            state.StackState->TaskContinuation = taskCont;
+            state.StackState->Notifier = taskCont;
+            state.StackState->NotifierKind = NotifierKind.TaskContinuation;
 
             state.CaptureContexts();
             AsyncSuspend(taskCont);
@@ -623,73 +598,131 @@ namespace System.Runtime.CompilerServices
             taskCont.Initialize<T>(task);
 
             sentinelContinuation.Next = taskCont;
-            state.StackState->TaskContinuation = taskCont;
+            state.StackState->Notifier = taskCont;
+            state.StackState->NotifierKind = NotifierKind.TaskContinuation;
 
             state.CaptureContexts();
             AsyncSuspend(taskCont);
             return default!;
         }
 
-        // The next four overloads 'TransparentAwait' are called by the JIT in
-        // async versions of task-returning methods to await the task that
-        // would normally be returned.
+        private static unsafe Continuation SetValueTaskSuspensionState(
+            ref RuntimeAsyncAwaitState state,
+            object obj,
+            short token,
+            NotifierKind kind,
+            delegate*<object, Action<object?>, object?, short, ValueTaskSourceOnCompletedFlags, void> onCompleted)
+        {
+            Continuation sentinelContinuation = state.SentinelContinuation ??= new Continuation();
+            if (kind >= NotifierKind.AwaitedTask)
+            {
+                Debug.Assert(obj is Task);
+                Debug.Assert(kind <= NotifierKind.AwaitedTaskTransparent);
+                RuntimeAsyncStackState* stackState = state.StackState;
+                stackState->Notifier = obj;
+                stackState->NotifierKind = kind;
+                state.CaptureContexts();
+            }
+            else
+            {
+                Debug.Assert(kind is >= NotifierKind.ValueTaskSource and <= NotifierKind.ValueTaskSourceTransparent);
+                SetValueTaskSourceSuspensionState(ref state, obj, token, kind, onCompleted);
+            }
+
+            return sentinelContinuation;
+        }
+
+        [Intrinsic]
         [BypassReadyToRun]
-        [MethodImpl(MethodImplOptions.Async)]
-        private static void TransparentAwait(Task task)
+        [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.Async)]
+        [StackTraceHidden]
+        private static unsafe void SuspendTask(Task task, NotifierKind kind)
+        {
+            Debug.Assert(kind is >= NotifierKind.AwaitedTask and <= NotifierKind.AwaitedTaskTransparent);
+            ref RuntimeAsyncAwaitState state = ref t_runtimeAsyncAwaitState;
+            Continuation sentinelContinuation = state.SentinelContinuation ??= new Continuation();
+            RuntimeAsyncStackState* stackState = state.StackState;
+            stackState->Notifier = task;
+            stackState->NotifierKind = kind;
+            state.CaptureContexts();
+            AsyncSuspend(sentinelContinuation);
+        }
+
+        [Intrinsic]
+        [BypassReadyToRun]
+        [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.Async)]
+        [StackTraceHidden]
+        private static unsafe void SuspendValueTask(object obj, short token, NotifierKind kind)
+        {
+            ref RuntimeAsyncAwaitState state = ref t_runtimeAsyncAwaitState;
+            AsyncSuspend(SetValueTaskSuspensionState(ref state, obj, token, kind, &ValueTaskSourceContinuation.OnCompleted));
+        }
+
+        [Intrinsic]
+        [BypassReadyToRun]
+        [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.Async)]
+        [StackTraceHidden]
+        private static unsafe void SuspendValueTask<T>(object obj, short token, NotifierKind kind)
+        {
+            ref RuntimeAsyncAwaitState state = ref t_runtimeAsyncAwaitState;
+            AsyncSuspend(SetValueTaskSuspensionState(ref state, obj, token, kind, &ValueTaskSourceContinuation.OnCompleted<T>));
+        }
+
+        [BypassReadyToRun]
+        [MethodImpl(MethodImplOptions.Async | MethodImplOptions.AggressiveInlining)]
+        [StackTraceHidden]
+        private static void AwaitTask(Task task, ConfigureAwaitOptions options, bool transparent)
         {
             if (!task.IsCompleted)
             {
-                TailAwait();
-                TransparentSuspend(task);
-                return;
+                if (HasCallerContinuation())
+                {
+                    NotifierKind kind = transparent
+                        ? NotifierKind.AwaitedTaskTransparent
+                        : ((options & ConfigureAwaitOptions.ContinueOnCapturedContext) != 0 ? NotifierKind.AwaitedTaskCaptureContext : NotifierKind.AwaitedTask);
+                    SuspendTask(task, kind);
+                }
+                else if (transparent)
+                {
+                    TailAwait();
+                    TransparentSuspend(task);
+                    return;
+                }
+                else
+                {
+                    TailAwait();
+                    Suspend(task, options);
+                    return;
+                }
             }
 
             TaskAwaiter.ValidateEnd(task);
         }
 
         [BypassReadyToRun]
-        [MethodImpl(MethodImplOptions.Async)]
-        private static void TransparentAwait(ValueTask task)
+        [MethodImpl(MethodImplOptions.Async | MethodImplOptions.AggressiveInlining)]
+        [StackTraceHidden]
+        private static T AwaitTask<T>(Task<T> task, ConfigureAwaitOptions options, bool transparent)
         {
-            object? obj = task._obj;
-            if (obj == null)
+            if (((options & ConfigureAwaitOptions.ForceYielding) != 0) || !task.IsCompleted)
             {
-                return;
-            }
-
-            if (obj is Task t)
-            {
-                if (!t.IsCompleted)
+                if (HasCallerContinuation())
+                {
+                    NotifierKind kind = transparent
+                        ? NotifierKind.AwaitedTaskTransparent
+                        : ((options & ConfigureAwaitOptions.ContinueOnCapturedContext) != 0 ? NotifierKind.AwaitedTaskCaptureContext : NotifierKind.AwaitedTask);
+                    SuspendTask(task, kind);
+                }
+                else if (transparent)
                 {
                     TailAwait();
-                    TransparentSuspend(t);
-                    return;
+                    return TransparentSuspend(task);
                 }
-
-                TaskAwaiter.ValidateEnd(t);
-                return;
-            }
-
-            Debug.Assert(obj is IValueTaskSource);
-            IValueTaskSource vts = Unsafe.As<object, IValueTaskSource>(ref obj);
-            if (vts.GetStatus(task._token) == ValueTaskSourceStatus.Pending)
-            {
-                TailAwait();
-                TransparentSuspend(vts, task._token);
-                return;
-            }
-
-            vts.GetResult(task._token);
-        }
-
-        [BypassReadyToRun]
-        [MethodImpl(MethodImplOptions.Async)]
-        private static T TransparentAwait<T>(Task<T> task)
-        {
-            if (!task.IsCompleted)
-            {
-                TailAwait();
-                return TransparentSuspend(task);
+                else
+                {
+                    TailAwait();
+                    return Suspend(task, options);
+                }
             }
 
             TaskAwaiter.ValidateEnd(task);
@@ -697,36 +730,179 @@ namespace System.Runtime.CompilerServices
         }
 
         [BypassReadyToRun]
-        [MethodImpl(MethodImplOptions.Async)]
-        private static T TransparentAwait<T>(ValueTask<T> task)
+        [MethodImpl(MethodImplOptions.Async | MethodImplOptions.AggressiveInlining)]
+        [StackTraceHidden]
+        private static void AwaitValueTask(ValueTask task, bool continueOnCapturedContext, bool transparent)
         {
             object? obj = task._obj;
-            if (obj == null)
+            if (obj is null)
+            {
+                return;
+            }
+
+            short token = task._token;
+            bool isTask;
+            bool isPending;
+            if (obj is Task t)
+            {
+                isTask = true;
+                isPending = !t.IsCompleted;
+            }
+            else
+            {
+                Debug.Assert(obj is IValueTaskSource);
+                isTask = false;
+                isPending = Unsafe.As<object, IValueTaskSource>(ref obj).GetStatus(token) == ValueTaskSourceStatus.Pending;
+            }
+
+            if (isPending)
+            {
+                if (HasCallerContinuation())
+                {
+                    NotifierKind kind = isTask
+                        ? (transparent ? NotifierKind.AwaitedTaskTransparent : (continueOnCapturedContext ? NotifierKind.AwaitedTaskCaptureContext : NotifierKind.AwaitedTask))
+                        : (transparent ? NotifierKind.ValueTaskSourceTransparent : (continueOnCapturedContext ? NotifierKind.ValueTaskSourceCaptureContext : NotifierKind.ValueTaskSource));
+                    SuspendValueTask(obj, token, kind);
+                }
+                else if (isTask)
+                {
+                    if (transparent)
+                    {
+                        TailAwait();
+                        TransparentSuspend(Unsafe.As<Task>(obj));
+                        return;
+                    }
+
+                    TailAwait();
+                    Suspend(Unsafe.As<Task>(obj), continueOnCapturedContext ? ConfigureAwaitOptions.ContinueOnCapturedContext : ConfigureAwaitOptions.None);
+                    return;
+                }
+                else
+                {
+                    if (transparent)
+                    {
+                        TailAwait();
+                        TransparentSuspend(Unsafe.As<object, IValueTaskSource>(ref obj), token);
+                        return;
+                    }
+
+                    TailAwait();
+                    Suspend(Unsafe.As<object, IValueTaskSource>(ref obj), token, continueOnCapturedContext);
+                    return;
+                }
+            }
+
+            if (isTask)
+            {
+                TaskAwaiter.ValidateEnd(Unsafe.As<Task>(obj));
+                return;
+            }
+
+            Unsafe.As<object, IValueTaskSource>(ref obj).GetResult(token);
+        }
+
+        [BypassReadyToRun]
+        [MethodImpl(MethodImplOptions.Async | MethodImplOptions.AggressiveInlining)]
+        [StackTraceHidden]
+        private static T AwaitValueTask<T>(ValueTask<T> task, bool continueOnCapturedContext, bool transparent)
+        {
+            object? obj = task._obj;
+            if (obj is null)
             {
                 return task._result!;
             }
 
+            short token = task._token;
+            bool isTask;
+            bool isPending;
             if (obj is Task<T> t)
             {
-                if (!t.IsCompleted)
-                {
-                    TailAwait();
-                    return TransparentSuspend(t);
-                }
-
-                TaskAwaiter.ValidateEnd(t);
-                return t.ResultOnSuccess;
+                isTask = true;
+                isPending = !t.IsCompleted;
             }
-
-            Debug.Assert(obj is IValueTaskSource<T>);
-            IValueTaskSource<T> vts = Unsafe.As<object, IValueTaskSource<T>>(ref obj);
-            if (vts.GetStatus(task._token) == ValueTaskSourceStatus.Pending)
+            else
             {
-                TailAwait();
-                return TransparentSuspend(vts, task._token);
+                Debug.Assert(obj is IValueTaskSource<T>);
+                isTask = false;
+                isPending = Unsafe.As<object, IValueTaskSource<T>>(ref obj).GetStatus(token) == ValueTaskSourceStatus.Pending;
             }
 
-            return vts.GetResult(task._token);
+            if (isPending)
+            {
+                if (HasCallerContinuation())
+                {
+                    NotifierKind kind = isTask
+                        ? (transparent ? NotifierKind.AwaitedTaskTransparent : (continueOnCapturedContext ? NotifierKind.AwaitedTaskCaptureContext : NotifierKind.AwaitedTask))
+                        : (transparent ? NotifierKind.ValueTaskSourceTransparent : (continueOnCapturedContext ? NotifierKind.ValueTaskSourceCaptureContext : NotifierKind.ValueTaskSource));
+                    SuspendValueTask<T>(obj, token, kind);
+                }
+                else if (isTask)
+                {
+                    if (transparent)
+                    {
+                        TailAwait();
+                        return TransparentSuspend(Unsafe.As<Task<T>>(obj));
+                    }
+
+                    TailAwait();
+                    return Suspend(Unsafe.As<Task<T>>(obj), continueOnCapturedContext ? ConfigureAwaitOptions.ContinueOnCapturedContext : ConfigureAwaitOptions.None);
+                }
+                else
+                {
+                    if (transparent)
+                    {
+                        TailAwait();
+                        return TransparentSuspend(Unsafe.As<object, IValueTaskSource<T>>(ref obj), token);
+                    }
+
+                    TailAwait();
+                    return Suspend(Unsafe.As<object, IValueTaskSource<T>>(ref obj), token, continueOnCapturedContext);
+                }
+            }
+
+            if (isTask)
+            {
+                Task<T> completedTask = Unsafe.As<Task<T>>(obj);
+                TaskAwaiter.ValidateEnd(completedTask);
+                return completedTask.ResultOnSuccess;
+            }
+
+            return Unsafe.As<object, IValueTaskSource<T>>(ref obj).GetResult(token);
+        }
+
+        // The next four overloads 'TransparentAwait' are called by the JIT in
+        // async versions of task-returning methods to await the task that
+        // would normally be returned.
+        [BypassReadyToRun]
+        [MethodImpl(MethodImplOptions.Async | MethodImplOptions.AggressiveInlining)]
+        private static void TransparentAwait(Task task)
+        {
+            TailAwait();
+            AwaitTask(task, ConfigureAwaitOptions.None, transparent: true);
+        }
+
+        [BypassReadyToRun]
+        [MethodImpl(MethodImplOptions.Async | MethodImplOptions.AggressiveInlining)]
+        private static void TransparentAwait(ValueTask task)
+        {
+            TailAwait();
+            AwaitValueTask(task, continueOnCapturedContext: false, transparent: true);
+        }
+
+        [BypassReadyToRun]
+        [MethodImpl(MethodImplOptions.Async | MethodImplOptions.AggressiveInlining)]
+        private static T TransparentAwait<T>(Task<T> task)
+        {
+            TailAwait();
+            return AwaitTask(task, ConfigureAwaitOptions.None, transparent: true);
+        }
+
+        [BypassReadyToRun]
+        [MethodImpl(MethodImplOptions.Async | MethodImplOptions.AggressiveInlining)]
+        private static T TransparentAwait<T>(ValueTask<T> task)
+        {
+            TailAwait();
+            return AwaitValueTask(task, continueOnCapturedContext: false, transparent: true);
         }
 
         // Represents execution of a chain of suspended and resuming runtime
@@ -771,6 +947,15 @@ namespace System.Runtime.CompilerServices
 
             internal unsafe bool HandleSuspended(ref RuntimeAsyncAwaitState state)
             {
+                Continuation sentinelContinuation = state.SentinelContinuation!;
+                Continuation headContinuation = sentinelContinuation.Next!;
+                sentinelContinuation.Next = null;
+
+                return HandleSuspended(ref state, headContinuation);
+            }
+
+            private unsafe bool HandleSuspended(ref RuntimeAsyncAwaitState state, Continuation headContinuation)
+            {
                 Thread? currentThread = state.CurrentThread;
                 Debug.Assert(currentThread != null);
 
@@ -787,119 +972,101 @@ namespace System.Runtime.CompilerServices
                     currentThread._synchronizationContext = suspendingSyncContext;
                 }
 
-                Continuation sentinelContinuation = state.SentinelContinuation!;
-                Continuation headContinuation = sentinelContinuation.Next!;
-                sentinelContinuation.Next = null;
-
                 SetContinuationState(headContinuation);
 
                 try
                 {
-                    if (stackState->ValueTaskSourceContinuation is { } valueTaskSourceCont)
+                    switch (stackState->NotifierKind)
                     {
-                        Debug.Assert(headContinuation == valueTaskSourceCont);
-                        object? source = valueTaskSourceCont.Source;
-                        Debug.Assert(source != null);
-                        // The awaiter must inform the ValueTaskSource on whether the continuation
-                        // wants to run on a context, although the source may decide to ignore the suggestion.
-                        // Since the behavior of the source takes precedence, we clear the context flags of
-                        // the awaiting continuation (so it will run transparently on what the source decides)
-                        // and then tell the source if the awaiting frame prefers to continue on a context.
-                        // The reason why we do it here and not when the notifier is created is because
-                        // the continuation chain builds from the innermost frame out and at the time when the
-                        // notifier is created we do not know yet if the caller wants to continue on a context.
+                        case NotifierKind.ValueTaskSource:
+                            InvokeValueTaskSourceOnCompleted(stackState, ValueTaskSourceOnCompletedFlags.None);
+                            break;
 
-                        // Skip to a nontransparent/user continuation. Such continuation must exist.
-                        // Since we see a VTS notifier, something was directly or indirectly
-                        // awaiting either an async thunk for a ValueTask-returning method or
-                        // the direct AsyncHelpers.Await(ValueTask/ValueTask<T>) path.
-                        // In either case, that can only happen in nontransparent/user code.
-                        Continuation contWithContinueFlags = valueTaskSourceCont;
-                        while ((contWithContinueFlags.Flags & (ContinuationFlags.AllContinuationFlags | ContinuationFlags.ValueTaskAdaptedToTask)) == 0 &&
-                               contWithContinueFlags.Next != null)
+                        case NotifierKind.ValueTaskSourceCaptureContext:
+                            InvokeValueTaskSourceOnCompleted(
+                                stackState,
+                                HasNonDefaultSchedulingContext(suspendingSyncContext)
+                                    ? ValueTaskSourceOnCompletedFlags.UseSchedulingContext
+                                    : ValueTaskSourceOnCompletedFlags.None);
+                            break;
+
+                        case NotifierKind.ValueTaskSourceTransparent:
+                            InvokeValueTaskSourceOnCompleted(stackState, GetTransparentValueTaskSourceFlags(headContinuation));
+                            break;
+
+                        case NotifierKind.AwaitedTask:
+                            RegisterAwaitedTask(ref state, Unsafe.As<Task>(stackState->Notifier!), continuationContext: null, ContinuationFlags.ContinueOnThreadPool);
+                            break;
+
+                        case NotifierKind.AwaitedTaskCaptureContext:
                         {
-                            contWithContinueFlags = contWithContinueFlags.Next;
-                        }
-
-                        ContinuationFlags continuationFlags = contWithContinueFlags.Flags;
-                        const ContinuationFlags continueOnContextFlags =
-                            ContinuationFlags.ContinueOnCapturedSynchronizationContext |
-                            ContinuationFlags.ContinueOnCapturedTaskScheduler;
-
-                        ValueTaskSourceOnCompletedFlags configFlags = ValueTaskSourceOnCompletedFlags.None;
-                        if ((continuationFlags & continueOnContextFlags) != 0)
-                        {
-                            // if await has captured some context, inform the source
-                            configFlags = ValueTaskSourceOnCompletedFlags.UseSchedulingContext;
-                        }
-
-                        // Clear continuation flags, so that continuation runs transparently
-                        contWithContinueFlags.Flags &= ~ContinuationFlags.AllContinuationFlags;
-
-                        valueTaskSourceCont.OnCompletedValueTaskSource(
-                            source,
-                            ThreadPool.s_dispatchRuntimeAsyncContinuationsCallback,
-                            this,
-                            valueTaskSourceCont.Token,
-                            configFlags);
-                    }
-                    else if (stackState->AwaiterContinuation != null)
-                    {
-                        // The awaiter is stored in the continuation for the caller of
-                        // AwaitAwaiterInContinuation or UnsafeAwaitAwaiterInContinuation.
-                        Debug.Assert((headContinuation.Flags & ContinuationFlags.AllContinuationFlags) == 0);
-                        stackState->AwaiterContinuation(
-                            headContinuation, stackState->AwaiterOffset, GetContinuationAction());
-                    }
-                    else if (stackState->CriticalNotifier is { } critNotifier)
-                    {
-                        // Result of async call to AwaitAwaiter or UnsafeAwaitAwaiter.
-                        // These never have special continuation context handling.
-                        Debug.Assert((headContinuation.Flags & ContinuationFlags.AllContinuationFlags) == 0);
-                        critNotifier.UnsafeOnCompleted(GetContinuationAction());
-                    }
-                    else if (stackState->TaskContinuation is { } taskCont)
-                    {
-                        Debug.Assert(headContinuation == taskCont);
-                        // Runtime async callable wrapper for task returning
-                        // method. This implements the context transparent
-                        // forwarding and makes these wrappers minimal cost.
-                        Debug.Assert(taskCont.Task != null);
-
-                        // If the head continuation is transparent then proactively move to the continuation context of the upcoming user context.
-                        // This is an optimization to avoid unnecessary thread hopping and also maintains behavior parity with async1.
-                        if ((taskCont.Flags & ContinuationFlags.AllContinuationFlags) == 0)
-                        {
-                            const ContinuationFlags CapturedContextFlags =
-                                ContinuationFlags.ContinueOnCapturedSynchronizationContext |
-                                ContinuationFlags.ContinueOnCapturedTaskScheduler;
-                            Continuation? awaiter = taskCont.Next;
-                            while (awaiter is not null && (awaiter.Flags & ContinuationFlags.AllContinuationFlags) == 0)
+                            Task awaitedTask = Unsafe.As<Task>(stackState->Notifier!);
+                            if (suspendingSyncContext is not null && suspendingSyncContext.GetType() != typeof(SynchronizationContext))
                             {
-                                awaiter = awaiter.Next;
+                                RegisterAwaitedTask(ref state, awaitedTask, suspendingSyncContext, ContinuationFlags.ContinueOnCapturedSynchronizationContext);
+                            }
+                            else if (TaskScheduler.InternalCurrent is { } scheduler && scheduler != TaskScheduler.Default)
+                            {
+                                RegisterAwaitedTask(ref state, awaitedTask, scheduler, ContinuationFlags.ContinueOnCapturedTaskScheduler);
+                            }
+                            else
+                            {
+                                RegisterAwaitedTask(ref state, awaitedTask, continuationContext: null, ContinuationFlags.ContinueOnThreadPool);
+                            }
+                            break;
+                        }
+
+                        case NotifierKind.AwaitedTaskTransparent:
+                        {
+                            Task awaitedTask = Unsafe.As<Task>(stackState->Notifier!);
+                            TryTakeTransparentTaskContext(headContinuation, transferContinueOnThreadPool: true, out object? continuationContext, out ContinuationFlags contextFlags);
+                            RegisterAwaitedTask(ref state, awaitedTask, continuationContext, contextFlags);
+                            break;
+                        }
+
+                        case NotifierKind.AwaiterContinuation:
+                            // The awaiter is stored in the continuation for the caller of
+                            // AwaitAwaiterInContinuation or UnsafeAwaitAwaiterInContinuation.
+                            Debug.Assert((headContinuation.Flags & ContinuationFlags.AllContinuationFlags) == 0);
+                            ((delegate*<Continuation, int, Action, void>)stackState->NotifierCallback)(
+                                headContinuation, stackState->NotifierData, GetContinuationAction());
+                            break;
+
+                        case NotifierKind.CriticalNotifier:
+                            // Result of async call to AwaitAwaiter or UnsafeAwaitAwaiter.
+                            // These never have special continuation context handling.
+                            Debug.Assert((headContinuation.Flags & ContinuationFlags.AllContinuationFlags) == 0);
+                            Unsafe.As<ICriticalNotifyCompletion>(stackState->Notifier!).UnsafeOnCompleted(GetContinuationAction());
+                            break;
+
+                        case NotifierKind.TaskContinuation:
+                        {
+                            RuntimeAsyncTaskContinuation taskCont = Unsafe.As<RuntimeAsyncTaskContinuation>(stackState->Notifier!);
+                            Debug.Assert(headContinuation == taskCont);
+                            Debug.Assert(taskCont.Task is not null);
+
+                            // If the head continuation is transparent then proactively move to the continuation context of the upcoming user context.
+                            // This is an optimization to avoid unnecessary thread hopping and also maintains behavior parity with async1.
+                            if ((taskCont.Flags & ContinuationFlags.AllContinuationFlags) == 0 &&
+                                TryTakeTransparentTaskContext(taskCont.Next, transferContinueOnThreadPool: false, out object? continuationContext, out ContinuationFlags contextFlags))
+                            {
+                                taskCont.ContinuationContext = continuationContext;
+                                taskCont.Flags |= contextFlags;
                             }
 
-                            if (awaiter is not null && (awaiter.Flags & CapturedContextFlags) != 0)
+                            taskCont.RuntimeAsyncTask = this;
+                            if (!taskCont.Task.AddTaskContinuation(taskCont, addBeforeOthers: false))
                             {
-                                taskCont.ContinuationContext = awaiter.GetContinuationContext();
-                                taskCont.Flags |= awaiter.Flags & CapturedContextFlags;
-
-                                // Apply the captured context once, when dispatching this continuation.
-                                awaiter.Flags &= ~CapturedContextFlags;
+                                taskCont.Execute(canInline: false);
                             }
+                            break;
                         }
 
-                        taskCont.RuntimeAsyncTask = this;
-                        if (!taskCont.Task.AddTaskContinuation(taskCont, addBeforeOthers: false))
-                        {
-                            taskCont.Execute(canInline: false);
-                        }
-                    }
-                    else
-                    {
-                        Debug.Assert((headContinuation.Flags & ContinuationFlags.AllContinuationFlags) == 0);
-                        Debug.Assert(stackState->Notifier != null);
-                        stackState->Notifier!.OnCompleted(GetContinuationAction());
+                        default:
+                            Debug.Assert(stackState->NotifierKind == NotifierKind.Notifier);
+                            Debug.Assert((headContinuation.Flags & ContinuationFlags.AllContinuationFlags) == 0);
+                            Unsafe.As<INotifyCompletion>(stackState->Notifier!).OnCompleted(GetContinuationAction());
+                            break;
                     }
 
                     return true;
@@ -912,16 +1079,122 @@ namespace System.Runtime.CompilerServices
                 return false;
             }
 
-            internal void InstrumentedHandleSuspended(AsyncInstrumentation.Flags flags, ref RuntimeAsyncAwaitState state)
+            private static ValueTaskSourceOnCompletedFlags GetTransparentValueTaskSourceFlags(Continuation start)
+            {
+                // The awaiter must inform the ValueTaskSource on whether the continuation
+                // wants to run on a context, although the source may decide to ignore the suggestion.
+                // Since the behavior of the source takes precedence, we clear the context flags of
+                // the awaiting continuation (so it will run transparently on what the source decides)
+                // and then tell the source if the awaiting frame prefers to continue on a context.
+                Continuation contWithContinueFlags = start;
+                while ((contWithContinueFlags.Flags & (ContinuationFlags.AllContinuationFlags | ContinuationFlags.ValueTaskAdaptedToTask)) == 0 &&
+                       contWithContinueFlags.Next is not null)
+                {
+                    contWithContinueFlags = contWithContinueFlags.Next;
+                }
+
+                const ContinuationFlags ContinueOnContextFlags =
+                    ContinuationFlags.ContinueOnCapturedSynchronizationContext |
+                    ContinuationFlags.ContinueOnCapturedTaskScheduler;
+
+                ValueTaskSourceOnCompletedFlags configFlags = (contWithContinueFlags.Flags & ContinueOnContextFlags) != 0
+                    ? ValueTaskSourceOnCompletedFlags.UseSchedulingContext
+                    : ValueTaskSourceOnCompletedFlags.None;
+
+                contWithContinueFlags.Flags &= ~ContinuationFlags.AllContinuationFlags;
+                return configFlags;
+            }
+
+            private static bool TryTakeTransparentTaskContext(
+                Continuation? start,
+                bool transferContinueOnThreadPool,
+                out object? continuationContext,
+                out ContinuationFlags contextFlags)
+            {
+                const ContinuationFlags CapturedContextFlags =
+                    ContinuationFlags.ContinueOnCapturedSynchronizationContext |
+                    ContinuationFlags.ContinueOnCapturedTaskScheduler;
+
+                Continuation? awaiter = start;
+                while (awaiter is not null && (awaiter.Flags & ContinuationFlags.AllContinuationFlags) == 0)
+                {
+                    awaiter = awaiter.Next;
+                }
+
+                if (awaiter is not null && (awaiter.Flags & CapturedContextFlags) != 0)
+                {
+                    continuationContext = awaiter.GetContinuationContext();
+                    contextFlags = awaiter.Flags & CapturedContextFlags;
+                    awaiter.Flags &= ~CapturedContextFlags;
+                    return true;
+                }
+
+                continuationContext = null;
+                if (transferContinueOnThreadPool && awaiter is not null && (awaiter.Flags & ContinuationFlags.ContinueOnThreadPool) != 0)
+                {
+                    awaiter.Flags &= ~ContinuationFlags.ContinueOnThreadPool;
+                    contextFlags = ContinuationFlags.ContinueOnThreadPool;
+                    return true;
+                }
+
+                contextFlags = 0;
+                return false;
+            }
+
+            private unsafe void InvokeValueTaskSourceOnCompleted(RuntimeAsyncStackState* stackState, ValueTaskSourceOnCompletedFlags configFlags)
+            {
+                ((delegate*<object, Action<object?>, object?, short, ValueTaskSourceOnCompletedFlags, void>)stackState->NotifierCallback)(
+                    stackState->Notifier!,
+                    ThreadPool.s_dispatchRuntimeAsyncContinuationsCallback,
+                    this,
+                    (short)stackState->NotifierData,
+                    configFlags);
+            }
+
+            private void RegisterAwaitedTask(
+                ref RuntimeAsyncAwaitState state,
+                Task awaitedTask,
+                object? continuationContext,
+                ContinuationFlags contextFlags)
+            {
+                RuntimeAsyncTaskContinuation? taskCont = state.CachedTaskContinuation;
+                if (taskCont is not null)
+                {
+                    state.CachedTaskContinuation = null;
+                }
+                else
+                {
+                    taskCont = new RuntimeAsyncTaskContinuation();
+                }
+
+                Debug.Assert(taskCont.Task is null);
+                Debug.Assert((taskCont.Flags & ContinuationFlags.AllContinuationFlags) == 0);
+                taskCont.RuntimeAsyncTask = this;
+                taskCont.ContinuationContext = continuationContext;
+                taskCont.Flags |= contextFlags;
+
+                if (!awaitedTask.AddTaskContinuation(taskCont, addBeforeOthers: false))
+                {
+                    taskCont.Execute(canInline: false);
+                }
+            }
+
+            internal unsafe void InstrumentedHandleSuspended(AsyncInstrumentation.Flags flags, ref RuntimeAsyncAwaitState state)
             {
                 if (AsyncInstrumentation.IsEnabled.AsyncDebugger(flags))
                 {
-                    Continuation? nextContinuation = state.SentinelContinuation!.Next;
-                    AsyncDebugger.HandleSuspended(this, nextContinuation);
+                    Continuation sentinelContinuation = state.SentinelContinuation!;
+                    Continuation headContinuation = sentinelContinuation.Next!;
+                    sentinelContinuation.Next = null;
 
-                    if (!HandleSuspended(ref state))
+                    Task? awaitedTask = state.StackState->NotifierKind is >= NotifierKind.AwaitedTask and <= NotifierKind.AwaitedTaskTransparent
+                        ? Unsafe.As<Task>(state.StackState->Notifier)
+                        : null;
+                    AsyncDebugger.HandleSuspended(this, headContinuation, awaitedTask);
+
+                    if (!HandleSuspended(ref state, headContinuation))
                     {
-                        AsyncDebugger.HandleSuspendedFailed(this, nextContinuation);
+                        AsyncDebugger.HandleSuspendedFailed(this, headContinuation);
                     }
 
                     return;
@@ -1481,24 +1754,15 @@ namespace System.Runtime.CompilerServices
             flags |= ContinuationFlags.ContinueOnThreadPool;
         }
 
-        // Same as above, but only captures flags
-        private static void CaptureContinuationContextFlags(ref ContinuationFlags flags, Thread currentThread)
+        private static bool HasNonDefaultSchedulingContext(SynchronizationContext? syncCtx)
         {
-            SynchronizationContext? syncCtx = currentThread._synchronizationContext;
-            if (syncCtx != null && syncCtx.GetType() != typeof(SynchronizationContext))
+            if (syncCtx is not null && syncCtx.GetType() != typeof(SynchronizationContext))
             {
-                flags |= ContinuationFlags.ContinueOnCapturedSynchronizationContext;
-                return;
+                return true;
             }
 
             TaskScheduler? sched = TaskScheduler.InternalCurrent;
-            if (sched != null && sched != TaskScheduler.Default)
-            {
-                flags |= ContinuationFlags.ContinueOnCapturedTaskScheduler;
-                return;
-            }
-
-            flags |= ContinuationFlags.ContinueOnThreadPool;
+            return sched is not null && sched != TaskScheduler.Default;
         }
 
         // Restore the contexts that an inlined async frame captured when it logically returned to
@@ -1596,7 +1860,8 @@ namespace System.Runtime.CompilerServices
             taskCont.Flags |= flags;
 
             sentinelContinuation.Next = taskCont;
-            state.StackState->TaskContinuation = taskCont;
+            state.StackState->Notifier = taskCont;
+            state.StackState->NotifierKind = NotifierKind.TaskContinuation;
 
             state.CaptureContexts();
             AsyncSuspend(taskCont);
@@ -1955,6 +2220,8 @@ namespace System.Runtime.CompilerServices
 
         internal static class AsyncDebugger
         {
+            private static ConditionalWeakTable<Task, object>? s_awaitedTaskIds;
+
             public static void CreateAsyncContext(Task task)
             {
                 Task.AddToActiveTasks(task);
@@ -2016,30 +2283,51 @@ namespace System.Runtime.CompilerServices
                 Task.RemoveRuntimeAsyncContinuationTimestamp(curContinuation);
             }
 
-            public static void HandleSuspended(Task task, Continuation? nextContinuation)
+            public static void HandleSuspended(Task task, Continuation? nextContinuation, Task? awaitedTask)
             {
                 if (nextContinuation != null)
                 {
                     Task.TryAddRuntimeAsyncContinuationChainTimestamps(nextContinuation);
                 }
 
-                OutputTaskWaitBegin(task, nextContinuation);
+                OutputTaskWaitBegin(task, nextContinuation, awaitedTask);
             }
 
-            private static void OutputTaskWaitBegin(Task task, Continuation? continuation)
+            private static void OutputTaskWaitBegin(Task task, Continuation? continuation, Task? awaitedTask)
             {
-                if (continuation is RuntimeAsyncTaskContinuation { Task: Task awaitedTask })
+                Task? targetTask = awaitedTask ?? (continuation as RuntimeAsyncTaskContinuation)?.Task;
+                if (targetTask is not null)
                 {
                     TplEventSource log = TplEventSource.Log;
                     if (log.IsEnabled(EventLevel.Informational, TplEventSource.Keywords.TaskTransfer | TplEventSource.Keywords.Tasks))
                     {
+                        int targetTaskId = targetTask.Id;
+                        if (awaitedTask is not null)
+                        {
+                            ConditionalWeakTable<Task, object> table =
+                                Volatile.Read(ref s_awaitedTaskIds) ??
+                                Interlocked.CompareExchange(ref s_awaitedTaskIds, new ConditionalWeakTable<Task, object>(), null) ??
+                                s_awaitedTaskIds!;
+                            table.AddOrUpdate(task, targetTaskId);
+                        }
+                        else if (Volatile.Read(ref s_awaitedTaskIds) is { } existingTable)
+                        {
+                            existingTable.Remove(task);
+                        }
+
                         log.TaskWaitBegin(
                             task.m_taskScheduler?.Id ?? TaskScheduler.Default.Id,
                             task.Id,
-                            awaitedTask.Id,
+                            targetTaskId,
                             TplEventSource.TaskWaitBehavior.Asynchronous,
                             task.Id);
+                        return;
                     }
+                }
+
+                if (Volatile.Read(ref s_awaitedTaskIds) is { } staleTable)
+                {
+                    staleTable.Remove(task);
                 }
             }
 
@@ -2059,15 +2347,26 @@ namespace System.Runtime.CompilerServices
 
             private static void OutputTaskWaitEnd(Task task, Continuation? continuation)
             {
-                if (continuation is RuntimeAsyncTaskContinuation { Task: Task awaitedTask })
+                int targetTaskId = 0;
+                if (Volatile.Read(ref s_awaitedTaskIds) is { } table && table.Remove(task, out object? boxedId))
                 {
-                    TplEventSource log = TplEventSource.Log;
-                    if (log.IsEnabled(EventLevel.Verbose, TplEventSource.Keywords.Tasks))
+                    targetTaskId = (int)boxedId;
+                }
+
+                TplEventSource log = TplEventSource.Log;
+                if (log.IsEnabled(EventLevel.Verbose, TplEventSource.Keywords.Tasks))
+                {
+                    if (targetTaskId == 0 && continuation is RuntimeAsyncTaskContinuation { Task: Task awaitedTask })
+                    {
+                        targetTaskId = awaitedTask.Id;
+                    }
+
+                    if (targetTaskId != 0)
                     {
                         log.TaskWaitEnd(
                             task.m_taskScheduler?.Id ?? TaskScheduler.Default.Id,
                             task.Id,
-                            awaitedTask.Id);
+                            targetTaskId);
                     }
                 }
             }

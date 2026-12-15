@@ -3631,6 +3631,16 @@ GenTree* Compiler::impIntrinsic(CORINFO_CLASS_HANDLE    clsHnd,
         return gtNewNothingNode();
     }
 
+    if (ni == NI_System_Runtime_CompilerServices_AsyncHelpers_HasCallerContinuation)
+    {
+        const bool hasCallerContinuation = compIsForInlining() && impInlineRoot()->compIsAsync() &&
+                                           impInlineInfo->iciCall->IsAsync() &&
+                                           !impInlineInfo->iciCall->GetAsyncInfo().IsTailAwait;
+        JITDUMP("\nExpanding AsyncHelpers.HasCallerContinuation to %s early\n",
+                hasCallerContinuation ? "true" : "false");
+        return hasCallerContinuation ? gtNewTrue() : gtNewFalse();
+    }
+
     if (ni == NI_System_Runtime_CompilerServices_RuntimeHelpers_IsRuntimeAsync)
     {
         JITDUMP("\nExpanding RuntimeHelpers.IsRuntimeAsync to %s early\n", compIsAsync() ? "true" : "false");
@@ -7888,13 +7898,6 @@ void Compiler::impSetupAsyncCall(GenTreeCall*          call,
 
     if (compIsForInlining())
     {
-        // Two cases are inlined cheaply: async versions of synchronous methods, where
-        // all async calls are in tail position, and explicit tail awaits. In both the
-        // inlinee's tail can run in the caller's context, so we can inherit all context
-        // handling from the inlining call and no logical frame transition is needed when
-        // the inlinee returns.
-        bool inheritsCallerContexts = m_nextAwaitIsTail || compIsAsyncVersion();
-
         // We cannot inline if the callee returns valueTask.AsTask(). We need to preserve
         // the continuation in this case to be able to mark it with
         // CORINFO_CONTINUATION_VALUETASK_ADAPTED_TO_TASK.
@@ -7904,22 +7907,31 @@ void Compiler::impSetupAsyncCall(GenTreeCall*          call,
             return;
         }
 
+        // Calls from non-async into async go through thunks that are passed the
+        // continuation explicitly, so they cannot be inlined. This is a property of
+        // the root method being compiled, not of the callee, which inlines fine into
+        // an async root.
+        if (!impInlineRoot()->compIsAsync())
+        {
+            JITDUMP("Cannot inline an await into a non-async root method\n");
+            compInlineResult->NoteFatal(InlineObservation::CALLSITE_AWAIT_IN_NON_ASYNC_ROOT);
+            return;
+        }
+
+        // Inherit caller context handling for async versions of synchronous methods with only
+        // tail-position async calls, explicit tail awaits, or async inlinees that do not save/restore
+        // their own contexts at async callsites lacking PREFIX_IS_TASK_AWAIT. These cases need no
+        // logical frame transition when the inlinee returns.
+        bool inheritsCallerContexts = m_nextAwaitIsTail || compIsAsyncVersion() ||
+                                      (compIsAsync() && impInlineInfo->iciCall->IsAsync() &&
+                                       ((info.compMethodInfo->options & CORINFO_ASYNC_SAVE_CONTEXTS) == 0) &&
+                                       ((prefixFlags & PREFIX_IS_TASK_AWAIT) == 0));
+
         if (!inheritsCallerContexts)
         {
             if (!generalAsyncInliningEnabled())
             {
                 compInlineResult->NoteFatal(InlineObservation::CALLEE_AWAIT);
-                return;
-            }
-
-            // Calls from non-async into async go through thunks that are passed the
-            // continuation explicitly, so they cannot be inlined. This is a property of
-            // the root method being compiled, not of the callee, which inlines fine into
-            // an async root.
-            if (!impInlineRoot()->compIsAsync())
-            {
-                JITDUMP("Cannot inline an await into a non-async root method\n");
-                compInlineResult->NoteFatal(InlineObservation::CALLSITE_AWAIT_IN_NON_ASYNC_ROOT);
                 return;
             }
 
@@ -7978,9 +7990,10 @@ void Compiler::impSetupAsyncCall(GenTreeCall*          call,
             // Validate that below code won't override the handling
             assert((prefixFlags & PREFIX_IS_TASK_AWAIT) == 0);
 
-            asyncInfo.IsTailAwait =
-                inlCall->GetAsyncInfo().IsTailAwait && (m_nextAwaitIsTail || (call->gtReturnType == info.compRetType));
-            m_nextAwaitIsTail = false;
+            const bool isTailPosition =
+                m_nextAwaitIsTail || (compIsAsyncVersion() && (call->gtReturnType == info.compRetType));
+            asyncInfo.IsTailAwait = inlCall->GetAsyncInfo().IsTailAwait && isTailPosition;
+            m_nextAwaitIsTail     = false;
         }
     }
     else
@@ -12385,6 +12398,10 @@ NamedIntrinsic Compiler::lookupNamedIntrinsic(CORINFO_METHOD_HANDLE method)
                             {
                                 result = NI_System_Runtime_CompilerServices_AsyncHelpers_TailAwait;
                             }
+                            else if (strcmp(methodName, "HasCallerContinuation") == 0)
+                            {
+                                result = NI_System_Runtime_CompilerServices_AsyncHelpers_HasCallerContinuation;
+                            }
                             else if (strcmp(methodName, "AwaitAwaiter") == 0)
                             {
                                 result = NI_System_Runtime_CompilerServices_AsyncHelpers_AwaitAwaiter;
@@ -12393,7 +12410,9 @@ NamedIntrinsic Compiler::lookupNamedIntrinsic(CORINFO_METHOD_HANDLE method)
                             {
                                 result = NI_System_Runtime_CompilerServices_AsyncHelpers_UnsafeAwaitAwaiter;
                             }
-                            else if (strcmp(methodName, "Suspend") == 0)
+                            else if ((strcmp(methodName, "Suspend") == 0) ||
+                                     (strcmp(methodName, "SuspendValueTask") == 0) ||
+                                     (strcmp(methodName, "SuspendTask") == 0))
                             {
                                 result = NI_System_Runtime_CompilerServices_AsyncHelpers_Suspend;
                             }

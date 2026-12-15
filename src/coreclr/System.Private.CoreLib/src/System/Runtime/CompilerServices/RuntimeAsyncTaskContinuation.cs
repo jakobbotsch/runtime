@@ -26,48 +26,58 @@ namespace System.Runtime.CompilerServices
 
         internal void Execute(bool canInline)
         {
-            Debug.Assert(RuntimeAsyncTask != null);
+            Task raTask = RuntimeAsyncTask!;
+            Debug.Assert(raTask is not null);
 
-            if (((Flags & ContinuationFlags.AllContinuationFlags) == 0) || !QueueIfNecessary(canInline))
+            ContinuationFlags flags = Flags;
+            object? continuationContext = ContinuationContext;
+
+            if (Task is null)
+            {
+                RuntimeAsyncTask = null;
+                ContinuationContext = null;
+                Flags = 0;
+                AsyncHelpers.ReturnTaskContinuation(this);
+            }
+            else if ((flags & ContinuationFlags.AllContinuationFlags) != 0)
+            {
+                Flags = flags & ~ContinuationFlags.AllContinuationFlags;
+            }
+
+            if (((flags & ContinuationFlags.AllContinuationFlags) == 0) || !QueueIfNecessary(raTask, continuationContext, flags, canInline))
             {
                 if (canInline)
                 {
-                    RuntimeAsyncTask.ExecuteDirectly(null);
+                    raTask.ExecuteDirectly(null);
                 }
                 else
                 {
-                    ThreadPool.UnsafeQueueUserWorkItemInternal(RuntimeAsyncTask, preferLocal: true);
+                    ThreadPool.UnsafeQueueUserWorkItemInternal(raTask, preferLocal: true);
                 }
             }
         }
 
-        private bool QueueIfNecessary(bool canInline)
+        private static bool QueueIfNecessary(Task runtimeAsyncTask, object? continuationContext, ContinuationFlags flags, bool canInline)
         {
-            Debug.Assert(RuntimeAsyncTask != null);
-
-            if ((Flags & ContinuationFlags.ContinueOnThreadPool) != 0)
+            if ((flags & ContinuationFlags.ContinueOnThreadPool) != 0)
             {
-                Flags &= ~ContinuationFlags.ContinueOnThreadPool;
                 SynchronizationContext? ctx = Thread.CurrentThread._synchronizationContext;
-                if (ctx == null || ctx.GetType() == typeof(SynchronizationContext))
+                if (ctx is null || ctx.GetType() == typeof(SynchronizationContext))
                 {
                     TaskScheduler? sched = TaskScheduler.InternalCurrent;
-                    if (sched == null || sched == TaskScheduler.Default)
+                    if (sched is null || sched == TaskScheduler.Default)
                     {
                         // Can inline
                         return false;
                     }
                 }
 
-                ThreadPool.UnsafeQueueUserWorkItemInternal(RuntimeAsyncTask, preferLocal: true);
+                ThreadPool.UnsafeQueueUserWorkItemInternal(runtimeAsyncTask, preferLocal: true);
                 return true;
             }
 
-            if ((Flags & ContinuationFlags.ContinueOnCapturedSynchronizationContext) != 0)
+            if ((flags & ContinuationFlags.ContinueOnCapturedSynchronizationContext) != 0)
             {
-                Flags &= ~ContinuationFlags.ContinueOnCapturedSynchronizationContext;
-
-                object? continuationContext = ContinuationContext;
                 Debug.Assert(continuationContext is SynchronizationContext { });
                 SynchronizationContext continuationSyncCtx = (SynchronizationContext)continuationContext;
 
@@ -78,7 +88,7 @@ namespace System.Runtime.CompilerServices
 
                 try
                 {
-                    continuationSyncCtx.Post(TaskContinuationResume.s_postCallback, RuntimeAsyncTask);
+                    continuationSyncCtx.Post(TaskContinuationResume.s_postCallback, runtimeAsyncTask);
                 }
                 catch (Exception ex)
                 {
@@ -88,14 +98,12 @@ namespace System.Runtime.CompilerServices
                 return true;
             }
 
-            if ((Flags & ContinuationFlags.ContinueOnCapturedTaskScheduler) != 0)
+            if ((flags & ContinuationFlags.ContinueOnCapturedTaskScheduler) != 0)
             {
-                Flags &= ~ContinuationFlags.ContinueOnCapturedTaskScheduler;
-                object? continuationContext = ContinuationContext;
                 Debug.Assert(continuationContext is TaskScheduler { });
                 TaskScheduler sched = (TaskScheduler)continuationContext;
 
-                TaskSchedulerAwaitTaskContinuation.RunOrScheduleAction((Action)RuntimeAsyncTask.m_action!, sched, capturedContext: null, allowInlining: canInline);
+                TaskSchedulerAwaitTaskContinuation.RunOrScheduleAction((Action)runtimeAsyncTask.m_action!, sched, capturedContext: null, allowInlining: canInline);
 
                 return true;
             }

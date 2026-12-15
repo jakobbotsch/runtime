@@ -2615,6 +2615,7 @@ PhaseStatus Compiler::fgPrepareToInstrumentMethod()
             case NI_System_Runtime_CompilerServices_AsyncHelpers_AsyncSuspend:
             case NI_System_Runtime_CompilerServices_AsyncHelpers_AsyncCallContinuation:
             case NI_System_Runtime_CompilerServices_AsyncHelpers_TailAwait:
+            case NI_System_Runtime_CompilerServices_AsyncHelpers_HasCallerContinuation:
             case NI_System_Runtime_CompilerServices_StaticsHelpers_VolatileReadAsByref:
                 shouldBeInstrumented = false;
                 break;
