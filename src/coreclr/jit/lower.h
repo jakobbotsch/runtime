@@ -194,6 +194,24 @@ private:
     static bool          IsReturnRegisterCaptureType(var_types type, var_types regType);
     GenTreeStoreLclVars* TryLowerStoreLclVarsByExtraction(GenTreeStoreLclVars* store);
 
+    enum class RegisterInsertion
+    {
+        None,
+        Scalar,
+        Lanes,
+    };
+
+    static RegisterInsertion ClassifyRegisterInsertion(GenTreeFieldList::Use* use,
+                                                       unsigned               regStart,
+                                                       unsigned               regEnd,
+                                                       var_types              regType);
+#ifdef FEATURE_HW_INTRINSICS
+    GenTree* InsertFieldsAsLanes(GenTreeFieldList*       fieldList,
+                                 GenTreeFieldList::Use** use,
+                                 unsigned                regStart,
+                                 unsigned                regEnd,
+                                 var_types               regType);
+#endif
     template <typename GetRegisterInfoFunc>
     bool IsFieldListCompatibleWithRegisters(GenTreeFieldList* fieldList, unsigned numRegs, GetRegisterInfoFunc func);
     template <typename GetRegisterInfoFunc>

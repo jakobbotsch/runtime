@@ -5407,50 +5407,16 @@ bool Lowering::IsFieldListCompatibleWithRegisters(GenTreeFieldList*   fieldList,
             return false;
         }
 
-        do
+        if (ClassifyRegisterInsertion(use, regStart, regEnd, regType) == RegisterInsertion::None)
         {
-            unsigned fieldStart = use->GetOffset();
+            JITDUMP("it is not; the fields of register %u cannot be inserted into it\n", i);
+            return false;
+        }
 
-            if (fieldStart < regStart)
-            {
-                // Not fully contained in a register.
-                // TODO-CQ: Could just remove these fields if they don't partially overlap with the next register.
-                JITDUMP("it is not; field [%06u] starts before register %u\n", Compiler::dspTreeID(use->GetNode()), i);
-                return false;
-            }
-
-            if (fieldStart >= regEnd)
-            {
-                break;
-            }
-
-            unsigned fieldEnd = fieldStart + genTypeSize(use->GetType());
-            if (fieldEnd > regEnd)
-            {
-                JITDUMP("it is not; field [%06u] ends after register %u\n", Compiler::dspTreeID(use->GetNode()), i);
-                return false;
-            }
-
-            // float -> float insertions are not yet supported
-            if (varTypeUsesFloatReg(use->GetNode()) && varTypeUsesFloatReg(regType) && (fieldStart != regStart))
-            {
-                JITDUMP("it is not; field [%06u] requires an insertion into register %u\n",
-                        Compiler::dspTreeID(use->GetNode()), i);
-                return false;
-            }
-
-            // int -> float is currently only supported if we can do it as a single bitcast (i.e. without insertions
-            // required)
-            if (varTypeUsesIntReg(use->GetNode()) && varTypeUsesFloatReg(regType) &&
-                (genTypeSize(regType) > TARGET_POINTER_SIZE))
-            {
-                JITDUMP("it is not; field [%06u] requires an insertion into float register %u of size %d\n",
-                        Compiler::dspTreeID(use->GetNode()), i, genTypeSize(regType));
-                return false;
-            }
-
+        while ((use != nullptr) && (use->GetOffset() < regEnd))
+        {
             use = use->GetNext();
-        } while (use != nullptr);
+        }
     }
 
     if (use != nullptr)
@@ -5463,6 +5429,132 @@ bool Lowering::IsFieldListCompatibleWithRegisters(GenTreeFieldList*   fieldList,
     JITDUMP("it is\n");
     return true;
 }
+
+//----------------------------------------------------------------------------------------------
+// ClassifyRegisterInsertion: Choose how to combine fields into a register.
+//   IsFieldListCompatibleWithRegisters and LowerFieldListToFieldListOfRegisters
+//   share this decision so compatibility checks match the lowering strategy.
+//
+// Arguments:
+//   use      - The first field to consider for the register
+//   regStart - Offset of the register within the struct
+//   regEnd   - End offset of the register within the struct
+//   regType  - Type of the register
+//
+// Returns:
+//   RegisterInsertion::Scalar when scalar operations and at most one bitcast
+//   suffice; otherwise RegisterInsertion::Lanes when all fields fit aligned
+//   vector lanes, or RegisterInsertion::None when neither strategy applies.
+//   Prefer scalar operations to avoid unnecessary vector construction.
+//
+Lowering::RegisterInsertion Lowering::ClassifyRegisterInsertion(GenTreeFieldList::Use* use,
+                                                                unsigned               regStart,
+                                                                unsigned               regEnd,
+                                                                var_types              regType)
+{
+    bool scalar = true;
+    bool lanes  = varTypeUsesFloatReg(regType);
+
+    for (; (use != nullptr) && (use->GetOffset() < regEnd); use = use->GetNext())
+    {
+        unsigned  fieldStart = use->GetOffset();
+        var_types fieldType  = use->GetType();
+
+        if ((fieldStart < regStart) || (fieldStart + genTypeSize(fieldType) > regEnd))
+        {
+            return RegisterInsertion::None;
+        }
+
+        if (!varTypeUsesFloatReg(regType))
+        {
+            continue;
+        }
+
+        if (varTypeUsesFloatReg(use->GetNode()) ? (fieldStart != regStart)
+                                                : (genTypeSize(regType) > TARGET_POINTER_SIZE))
+        {
+            scalar = false;
+        }
+
+        if ((Compiler::gtGetRegisterFieldLaneType(fieldType) == TYP_UNDEF) ||
+            (((fieldStart - regStart) % genTypeSize(fieldType)) != 0))
+        {
+            lanes = false;
+        }
+    }
+
+    if (scalar)
+    {
+        return RegisterInsertion::Scalar;
+    }
+
+    return lanes ? RegisterInsertion::Lanes : RegisterInsertion::None;
+}
+
+#ifdef FEATURE_HW_INTRINSICS
+//----------------------------------------------------------------------------------------------
+// InsertFieldsAsLanes: Build a floating-point register value using vector lanes.
+//   WithElement preserves the other fields when inserting each aligned lane.
+//   Scalar registers use a vector view and ToScalar to recover the register type.
+//
+// Arguments:
+//   fieldList - The FIELD_LIST node
+//   use       - [in, out] The first field overlapping the register; updated to
+//               the first field after the register
+//   regStart  - Offset of the register within the struct
+//   regEnd    - End offset of the register within the struct
+//   regType   - Type of the register
+//
+// Returns:
+//   The node producing the register value. New nodes are inserted before the
+//   FIELD_LIST and are not lowered.
+//
+GenTree* Lowering::InsertFieldsAsLanes(
+    GenTreeFieldList* fieldList, GenTreeFieldList::Use** use, unsigned regStart, unsigned regEnd, var_types regType)
+{
+    var_types vecType = varTypeIsSIMD(regType) ? regType : TYP_SIMD16;
+    unsigned  vecSize = genTypeSize(vecType);
+    GenTree*  vec     = nullptr;
+
+    for (; (*use != nullptr) && ((*use)->GetOffset() < regEnd); *use = (*use)->GetNext())
+    {
+        var_types laneType = Compiler::gtGetRegisterFieldLaneType((*use)->GetType());
+        GenTree*  value    = (*use)->GetNode();
+        unsigned  lane     = ((*use)->GetOffset() - regStart) / genTypeSize(laneType);
+
+        if (varTypeIsSIMD(value))
+        {
+            value = m_compiler->gtNewSimdToScalarNode(laneType, value, laneType, genTypeSize(value));
+            BlockRange().InsertBefore(fieldList, value);
+        }
+
+        if ((vec == nullptr) && (lane == 0))
+        {
+            vec = m_compiler->gtNewSimdCreateScalarUnsafeNode(vecType, value, laneType, vecSize);
+            BlockRange().InsertBefore(fieldList, vec);
+            continue;
+        }
+
+        if (vec == nullptr)
+        {
+            vec = m_compiler->gtNewZeroConNode(vecType);
+            BlockRange().InsertBefore(fieldList, vec);
+        }
+
+        GenTree* index = m_compiler->gtNewIconNode(lane);
+        vec            = m_compiler->gtNewSimdWithElementNode(vecType, vec, index, value, laneType, vecSize);
+        BlockRange().InsertBefore(fieldList, index, vec);
+    }
+
+    if (vecType != regType)
+    {
+        vec = m_compiler->gtNewSimdToScalarNode(regType, vec, regType, vecSize);
+        BlockRange().InsertBefore(fieldList, vec);
+    }
+
+    return vec;
+}
+#endif // FEATURE_HW_INTRINSICS
 
 //----------------------------------------------------------------------------------------------
 // LowerFieldListToFieldListOfRegisters:
@@ -5499,16 +5591,20 @@ void Lowering::LowerFieldListToFieldListOfRegisters(GenTreeFieldList*   fieldLis
 
         GenTree* fieldListPrev = fieldList->gtPrev;
 
-        do
+#ifdef FEATURE_HW_INTRINSICS
+        if (ClassifyRegisterInsertion(use, regStart, regEnd, regType) == RegisterInsertion::Lanes)
+        {
+            regEntry->SetNode(InsertFieldsAsLanes(fieldList, &use, regStart, regEnd, regType));
+            regEntry->SetType(regType);
+            regEntry->SetNext(use);
+        }
+#endif // FEATURE_HW_INTRINSICS
+
+        while ((use != nullptr) && (use->GetOffset() < regEnd))
         {
             unsigned fieldStart = use->GetOffset();
 
             assert(fieldStart >= regStart);
-
-            if (fieldStart >= regEnd)
-            {
-                break;
-            }
 
             var_types fieldType = use->GetType();
             GenTree*  value     = use->GetNode();
@@ -5572,7 +5668,7 @@ void Lowering::LowerFieldListToFieldListOfRegisters(GenTreeFieldList*   fieldLis
             regEntry->SetNode(value);
             regEntry->SetType(genActualType(value));
             use = regEntry->GetNext();
-        } while (use != nullptr);
+        }
 
         assert(regEntry != nullptr);
         if (varTypeUsesIntReg(regEntry->GetNode()) != varTypeUsesIntReg(regType))
@@ -6410,7 +6506,7 @@ GenTreeStoreLclVars* Lowering::TryLowerStoreLclVarsByExtraction(GenTreeStoreLclV
                 break;
             }
 
-            if (!Compiler::gtCanExtractRegisterField(varTypeUsesFloatReg(regType), type, dest.Offset - regOffset))
+            if (!Compiler::gtCanExtractRegisterField(regType, type, dest.Offset - regOffset))
             {
                 break;
             }

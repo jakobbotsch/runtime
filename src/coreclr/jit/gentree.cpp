@@ -10417,22 +10417,77 @@ GenTreeStoreLclVars* Compiler::gtNewStoreLclVarsNode(GenTree*                   
 }
 
 //------------------------------------------------------------------------
-// gtCanExtractRegisterField: Check whether gtNewRegisterFieldExtraction
-// supports extracting a field from a register-sized local.
+// gtGetRegisterFieldLaneType: Choose a lane type for field extraction or insertion.
 //
 // Arguments:
-//    fromFloatReg - Whether the register is a floating-point register
-//    fieldType    - Type of the field to extract
-//    offset       - Byte offset of the field relative to the start of the register
+//    fieldType - Type of the field
+//
+// Return Value:
+//    The lane type, or TYP_UNDEF if lanes are unsupported for this field or target.
+//    Small integers use unsigned lanes to preserve their bits; SIMD8 uses a double lane.
+//
+var_types Compiler::gtGetRegisterFieldLaneType(var_types fieldType)
+{
+#ifdef FEATURE_HW_INTRINSICS
+    if (varTypeIsSmall(fieldType))
+    {
+        return genTypeSize(fieldType) == 1 ? TYP_UBYTE : TYP_USHORT;
+    }
+
+    if (varTypeIsArithmetic(fieldType))
+    {
+        return fieldType;
+    }
+
+    if (fieldType == TYP_SIMD8)
+    {
+        return TYP_DOUBLE;
+    }
+#endif // FEATURE_HW_INTRINSICS
+
+    return TYP_UNDEF;
+}
+
+//------------------------------------------------------------------------
+// gtCanExtractRegisterField: Check whether a register field can be extracted by
+// retyping the local, accessing a vector lane, or shifting and narrowing integer bits.
+//
+// Arguments:
+//    regType   - Type of the register-sized local
+//    fieldType - Type of the field to extract
+//    offset    - Byte offset of the field relative to the start of the register
 //
 // Return Value:
 //    True if the extraction is supported.
 //
-bool Compiler::gtCanExtractRegisterField(bool fromFloatReg, var_types fieldType, unsigned offset)
+// Remarks:
+//    Fields in the same register file at offset zero can use a retyped local.
+//    With FEATURE_HW_INTRINSICS, lane-aligned fields can use GetElement. Scalar
+//    floating-point locals are viewed as vectors via CreateScalarUnsafe, which
+//    is free on xarch and arm64 and legal on wasm.
+//    The fallback bitcasts floating-point locals to register-sized integers.
+//    With LOWER_DECOMPOSE_LONGS, this cannot handle 8-byte registers because
+//    bitcasts to TYP_LONG are unsupported.
+//
+bool Compiler::gtCanExtractRegisterField(var_types regType, var_types fieldType, unsigned offset)
 {
-    // TODO-CQ: Float -> !float extractions are not supported
-    // TODO-CQ: Float -> float extractions with non-zero offset is not supported
-    return !fromFloatReg || (varTypeUsesFloatReg(fieldType) && (offset == 0));
+    if (!varTypeUsesFloatReg(regType))
+    {
+        return true;
+    }
+
+    if (varTypeUsesFloatReg(fieldType) && (offset == 0))
+    {
+        return true;
+    }
+
+    if ((gtGetRegisterFieldLaneType(fieldType) != TYP_UNDEF) && ((offset % genTypeSize(fieldType)) == 0))
+    {
+        return true;
+    }
+
+    return !varTypeIsSIMD(regType) && varTypeIsArithmetic(fieldType) &&
+           (!LOWER_DECOMPOSE_LONGS || (genTypeSize(regType) <= 4));
 }
 
 //------------------------------------------------------------------------
@@ -10453,25 +10508,11 @@ bool Compiler::gtCanExtractRegisterField(bool fromFloatReg, var_types fieldType,
 //
 GenTree* Compiler::gtNewRegisterFieldExtraction(unsigned regLclNum, var_types fieldType, unsigned offset)
 {
-    GenTree* value = gtNewLclVarNode(regLclNum);
+    GenTree*  value   = gtNewLclVarNode(regLclNum);
+    var_types regType = value->TypeGet();
 
-#ifdef TARGET_WASMARCH
-    if (varTypeIsSIMD(value) && !varTypeIsSIMD(fieldType))
+    if (varTypeUsesFloatReg(regType) && varTypeUsesFloatReg(fieldType) && (offset == 0))
     {
-        // Unlike native targets, wasm cannot reinterpret a v128 local access as a scalar.
-        const unsigned scalarSize = genTypeSize(fieldType);
-        assert((offset % scalarSize) == 0);
-
-        const unsigned laneIndex = offset / scalarSize;
-        return gtNewSimdGetElementNode(fieldType, value, gtNewIconNode(static_cast<ssize_t>(laneIndex)), fieldType,
-                                       genTypeSize(value));
-    }
-#endif // TARGET_WASMARCH
-
-    if (varTypeUsesFloatReg(value))
-    {
-        assert(offset == 0);
-
         value->gtType = fieldType;
 
 #ifdef FEATURE_SIMD
@@ -10484,6 +10525,37 @@ GenTree* Compiler::gtNewRegisterFieldExtraction(unsigned regLclNum, var_types fi
         }
 #endif
         return value;
+    }
+
+#ifdef FEATURE_HW_INTRINSICS
+    var_types laneType = gtGetRegisterFieldLaneType(fieldType);
+    if (varTypeUsesFloatReg(regType) && (laneType != TYP_UNDEF) && ((offset % genTypeSize(laneType)) == 0))
+    {
+        var_types vecType = varTypeIsSIMD(regType) ? regType : TYP_SIMD16;
+        if (vecType != regType)
+        {
+            value = gtNewSimdCreateScalarUnsafeNode(vecType, value, regType, genTypeSize(vecType));
+        }
+
+        GenTree* index = gtNewIconNode(offset / genTypeSize(laneType));
+        value          = gtNewSimdGetElementNode(genActualType(laneType), value, index, laneType, genTypeSize(vecType));
+
+        if (varTypeIsSIMD(fieldType))
+        {
+            value = gtNewSimdCreateScalarUnsafeNode(fieldType, value, laneType, genTypeSize(fieldType));
+        }
+        else if (varTypeIsSmall(fieldType) && varTypeIsSigned(fieldType))
+        {
+            value = gtNewCastNode(TYP_INT, value, false, fieldType);
+        }
+
+        return value;
+    }
+#endif // FEATURE_HW_INTRINSICS
+
+    if (varTypeUsesFloatReg(regType))
+    {
+        value = gtNewBitCastNode(genTypeSize(regType) == 8 ? TYP_LONG : TYP_INT, value);
     }
 
     var_types registerType = value->TypeGet();
