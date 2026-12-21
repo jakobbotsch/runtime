@@ -112,8 +112,9 @@ public:
     //  values.
     //
 
-    regMaskTP gcRegGCrefSetCur; // current regs holding GCrefs
-    regMaskTP gcRegByrefSetCur; // current regs holding Byrefs
+    regMaskTP gcRegGCrefSetCur;             // current regs holding GCrefs
+    regMaskTP gcRegByrefSetCur;             // current regs holding Byrefs
+    regMaskTP gcRegPinnedSetCur = RBM_NONE; // Pinned local homes, not temporary copies.
 
     VARSET_TP gcTrkStkPtrLcls; // set of tracked stack ptr lcls (GCref and Byref) - no args
     VARSET_TP gcVarPtrSetCur;  // currently live part of "gcTrkStkPtrLcls"
@@ -154,6 +155,11 @@ public:
     {
         regPtrDsc* rpdNext; // next entry in the list
         unsigned   rpdOffs; // the offset of the instruction
+        union
+        {
+            regMaskSmall rpdPinnedMask = 0; // Pin qualifiers for register births and deaths.
+            unsigned     rpdCallPinnedRegs; // Call-site pin qualifiers, indexed from REG_INT_FIRST.
+        };
 
         union // 2-16 byte union (depending on architecture)
         {
@@ -218,6 +224,10 @@ public:
     // In the "do work" mode, we use these slot ids to actually declare live ranges to the encoder.
     void gcMakeVarPtrTable(GcInfoEncoder* gcInfoEncoder, MakeRegPtrMode mode);
 
+#ifdef DEBUG
+    void gcVerifyPinnedLocalCoverage();
+#endif
+
     // At instruction offset "instrOffset," the set of registers indicated by "regMask" is becoming live or dead,
     // depending on whether "newState" is "GC_SLOT_DEAD" or "GC_SLOT_LIVE".  The subset of registers whose corresponding
     // bits are set in "byRefMask" contain by-refs rather than regular GC pointers. "*pPtrRegs" is the set of
@@ -230,7 +240,8 @@ public:
                                       regMaskSmall   regMask,
                                       GcSlotState    newState,
                                       regMaskSmall   byRefMask,
-                                      regMaskSmall*  pPtrRegs);
+                                      regMaskSmall*  pPtrRegs,
+                                      regMaskSmall   pinnedMask = 0);
 
     // regPtrDsc is also used to encode writes to the outgoing argument space (as if they were pushes)
     void gcInfoRecordGCStackArgLive(GcInfoEncoder* gcInfoEncoder, MakeRegPtrMode mode, regPtrDsc* genStackPtr);
@@ -283,6 +294,7 @@ public:
 
         regMaskSmall cdGCrefRegs;
         regMaskSmall cdByrefRegs;
+        regMaskSmall cdPinnedRegs;
     };
 
     CallDsc* gcCallDescList;

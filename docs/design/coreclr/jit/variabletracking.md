@@ -19,6 +19,8 @@ Table of Contents
 
 [Generating Variable Live Range](#Generating-Variable-Live-Range)
 
+[Pinned Local Homes](#pinned-local-homes)
+
 [Turning On Debug Info](#turning-on-debug-info)
 
 [Dumps and Debugging Support](#dumps-and-debugging-support)
@@ -242,6 +244,39 @@ The death of a variable is handled at the end of the last `BasicBlock` as variab
 ### Reporting Information
 
 We just iterate through all the `VariableLiveRange`s of all the variables that are tracked in `CodeGen::genSetScopeInfoUsingVariableRanges()`.
+
+Pinned Local Homes
+--------
+
+On x64 and arm64, `DOTNET_JitEnregPinnedLocals` (enabled by default) allows
+eligible scalar pinned byrefs to participate in late liveness and register
+allocation. Other pinned locals retain their untracked stack homes. The
+optimization requires full optimizations and excludes OSR and methods with EH.
+
+Immediately after rationalization, `fgEnregisterPinnedLocals` recognizes a
+single pinning definition, native-pointer copies with constant or unmodified
+native-local offsets, and clear stores. It propagates the pointer expression
+only where the pointer definition is available and the pin is active.
+Offset arithmetic remains native integer arithmetic, never an offset GC byref.
+Proven clears become `GT_UNPIN`, an ordering barrier with an ordinary use and
+an always-dead numbered local definition. Returns may also require `GT_UNPIN`,
+including on active incoming edges of a shared constant return.
+
+Pinning belongs to the local's current home, not to temporary copies.
+Intervals may split: register homes carry a pinned register qualifier and
+tracked stack homes carry `pinned_OFFSET_FLAG`. Code generation commits home
+changes and unpins at instruction-group boundaries so lazy emitter GC
+tracking cannot leave gaps or extend a pin past `GT_UNPIN`. If allocation
+falls back to an untracked stack home, `GT_UNPIN` emits the original zero store.
+For fully interruptible callers, a zero-code unpin immediately following a
+GC call needs a preceding NOP: a suspended caller is scanned at the call's
+return PC before the unpin has executed.
+
+In DEBUG builds, GC-info generation checks available IL-local debug home
+ranges against pinned GC lifetimes, including stack homes and call snapshots.
+These locals' debug ranges are not coalesced across instructions, preserving
+zero-code lifetime boundaries. This check does not cover compiler temporaries,
+inlined locals without debug ranges, or methods without debug information.
 
 Turning On Debug Info
 --------

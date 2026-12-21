@@ -3394,6 +3394,15 @@ void Compiler::fgDebugCheckFlagsAndTypes(GenTree* tree, BasicBlock* block)
 
     switch (tree->OperGet())
     {
+        case GT_UNPIN:
+        {
+            assert(tree->TypeIs(TYP_VOID));
+            GenTreeStoreLclVars* unpin = tree->AsStoreLclVars();
+            assert(unpin->gtCount == 1);
+            assert((unpin->GetDestination(0).Flags & (GTF_VAR_DEF | GTF_VAR_DEATH)) == (GTF_VAR_DEF | GTF_VAR_DEATH));
+            assert(lvaGetDesc(unpin->GetDestination(0).LclNum)->lvEnregPinned);
+            break;
+        }
         case GT_STORE_LCL_VARS:
         {
             GenTreeStoreLclVars* store = tree->AsStoreLclVars();

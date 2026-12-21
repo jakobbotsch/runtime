@@ -62,8 +62,9 @@ GCInfo::GCInfo(Compiler* theCompiler)
 
 void GCInfo::gcResetForBB()
 {
-    gcRegGCrefSetCur = RBM_NONE;
-    gcRegByrefSetCur = RBM_NONE;
+    gcRegGCrefSetCur  = RBM_NONE;
+    gcRegByrefSetCur  = RBM_NONE;
+    gcRegPinnedSetCur = RBM_NONE;
     VarSetOps::AssignNoCopy(m_compiler, gcVarPtrSetCur, VarSetOps::MakeEmpty(m_compiler));
 }
 

@@ -946,6 +946,7 @@ CodeGenInterface::VariableLiveKeeper::LiveRangeList* CodeGenInterface::VariableL
 // Arguments:
 //  varLocation  - the home of the variable.
 //  emit - an emitter* instance located at the first instruction where "varLocation" becomes valid.
+//  allowCoalesce - whether an adjacent range in the same home may be extended over one instruction.
 //
 // Assumptions:
 //  This variable is being born so it should currently be dead.
@@ -955,14 +956,14 @@ CodeGenInterface::VariableLiveKeeper::LiveRangeList* CodeGenInterface::VariableL
 //  beginning and exclusive of the end.
 //
 void CodeGenInterface::VariableLiveKeeper::VariableLiveDescriptor::startLiveRangeFromEmitter(
-    CodeGenInterface::siVarLoc varLocation, emitter* emit) const
+    CodeGenInterface::siVarLoc varLocation, emitter* emit, bool allowCoalesce) const
 {
     noway_assert(emit != nullptr);
 
     // Is the first "VariableLiveRange" or the previous one has been closed so its "m_EndEmitLocation" is valid
     noway_assert(m_VariableLiveRanges->empty() || m_VariableLiveRanges->back().m_EndEmitLocation.Valid());
 
-    if (!m_VariableLiveRanges->empty() &&
+    if (allowCoalesce && !m_VariableLiveRanges->empty() &&
         siVarLoc::Equals(&varLocation, &(m_VariableLiveRanges->back().m_VarLocation)) &&
         m_VariableLiveRanges->back().m_EndEmitLocation.IsPreviousInsNum(emit))
     {
@@ -1031,6 +1032,7 @@ void CodeGenInterface::VariableLiveKeeper::VariableLiveDescriptor::endLiveRangeA
 // Arguments:
 //  varLocation  - the new variable location.
 //  emit - an emitter* instance located at the first instruction where "varLocation" becomes valid.
+//  allowCoalesce - whether an adjacent range in the same home may be extended over one instruction.
 //
 // Assumptions:
 //  This variable should already be alive.
@@ -1040,7 +1042,7 @@ void CodeGenInterface::VariableLiveKeeper::VariableLiveDescriptor::endLiveRangeA
 //  beginning and exclusive of the end.
 //
 void CodeGenInterface::VariableLiveKeeper::VariableLiveDescriptor::updateLiveRangeAtEmitter(
-    CodeGenInterface::siVarLoc varLocation, emitter* emit) const
+    CodeGenInterface::siVarLoc varLocation, emitter* emit, bool allowCoalesce) const
 {
     // This variable is changing home so it has been started before during this block
     noway_assert(m_VariableLiveRanges != nullptr && !m_VariableLiveRanges->empty());
@@ -1054,7 +1056,7 @@ void CodeGenInterface::VariableLiveKeeper::VariableLiveDescriptor::updateLiveRan
     // Close previous live range
     endLiveRangeAtEmitter(emit);
 
-    startLiveRangeFromEmitter(varLocation, emit);
+    startLiveRangeFromEmitter(varLocation, emit, allowCoalesce);
 }
 
 #ifdef DEBUG
@@ -1269,7 +1271,8 @@ void CodeGenInterface::VariableLiveKeeper::siStartVariableLiveRange(const LclVar
 
         VariableLiveDescriptor* varLiveDsc = &m_vlrLiveDsc[varNum];
         // this variable live range is valid from this point
-        varLiveDsc->startLiveRangeFromEmitter(varLocation, m_compiler->GetEmitter());
+        // Pin coverage verification needs exact ranges, including zero-code UNPINs.
+        varLiveDsc->startLiveRangeFromEmitter(varLocation, m_compiler->GetEmitter(), !varDsc->lvEnregPinned);
     }
 }
 
@@ -1338,7 +1341,7 @@ void CodeGenInterface::VariableLiveKeeper::siUpdateVariableLiveRange(const LclVa
 
         // Report the home change for this variable
         VariableLiveDescriptor* varLiveDsc = &m_vlrLiveDsc[varNum];
-        varLiveDsc->updateLiveRangeAtEmitter(siVarLoc, m_compiler->GetEmitter());
+        varLiveDsc->updateLiveRangeAtEmitter(siVarLoc, m_compiler->GetEmitter(), !varDsc->lvEnregPinned);
     }
 }
 

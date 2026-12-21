@@ -4046,6 +4046,23 @@ int LinearScan::BuildStoreLclVars(GenTreeStoreLclVars* store)
 }
 
 //------------------------------------------------------------------------
+// BuildUnpin: Build a reg-optional use followed by an always-dead local def.
+//
+int LinearScan::BuildUnpin(GenTreeStoreLclVars* unpin)
+{
+    assert(unpin->OperIs(GT_UNPIN) && (unpin->gtCount == 1));
+    int        count = BuildOperandUses(unpin->Data());
+    LclVarDsc* dsc   = m_compiler->lvaGetDesc(unpin->GetDestination(0).LclNum);
+    if (isCandidateVar(dsc))
+    {
+        BuildStoreLocDef(unpin, dsc, nullptr, 0);
+        dsc->lvSingleDefRegCandidate                                          = false;
+        getIntervalForLocalVar(dsc->lvVarIndex)->lastRefPosition->regOptional = true;
+    }
+    return count;
+}
+
+//------------------------------------------------------------------------
 // BuildMultiRegStoreLoc: Build register requirements for a promoted local store.
 //
 int LinearScan::BuildMultiRegStoreLoc(GenTreeLclVar* storeLoc)

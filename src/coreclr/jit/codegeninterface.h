@@ -804,9 +804,13 @@ public:
             bool           hasVariableLiveRangeOpen() const;
             LiveRangeList* getLiveRanges() const;
 
-            void startLiveRangeFromEmitter(CodeGenInterface::siVarLoc varLocation, emitter* emit) const;
+            void startLiveRangeFromEmitter(CodeGenInterface::siVarLoc varLocation,
+                                           emitter*                   emit,
+                                           bool                       allowCoalesce = true) const;
             void endLiveRangeAtEmitter(emitter* emit) const;
-            void updateLiveRangeAtEmitter(CodeGenInterface::siVarLoc varLocation, emitter* emit) const;
+            void updateLiveRangeAtEmitter(CodeGenInterface::siVarLoc varLocation,
+                                          emitter*                   emit,
+                                          bool                       allowCoalesce = true) const;
 
 #ifdef DEBUG
             void dumpAllRegisterLiveRangesForBlock(emitter* emit, const CodeGenInterface* codeGen) const;

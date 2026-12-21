@@ -218,16 +218,16 @@ void TreeLifeUpdater<ForCodeGen>::UpdateLife(GenTree* tree)
     }
 
     // Note that after lowering, we can see indirect uses and definitions of tracked variables.
-    if (tree->OperIs(GT_STORE_LCL_VARS))
+    if (tree->OperIs(GT_STORE_LCL_VARS, GT_UNPIN))
     {
         // Code generation updates these one at a time, after consuming the
         // corresponding source register. Analysis sees simultaneous definitions.
-        assert(!ForCodeGen);
+        assert(!ForCodeGen || tree->OperIs(GT_UNPIN));
         GenTreeStoreLclVars* store = tree->AsStoreLclVars();
         for (unsigned i = 0; i < store->gtCount; i++)
         {
             GenTreeStoreLclVars::Destination& def = store->GetDestination(i);
-            UpdateLifeScalar(tree, def.LclNum, def.Flags, REG_NA);
+            UpdateLifeScalar(tree, def.LclNum, def.Flags, ForCodeGen ? static_cast<regNumber>(def.RegNum) : REG_NA);
         }
     }
     else if (tree->OperIsNonPhiLocal())

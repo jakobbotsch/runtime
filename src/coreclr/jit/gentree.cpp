@@ -8786,6 +8786,7 @@ bool GenTree::OperRequiresAsgFlag() const
     switch (OperGet())
     {
         case GT_STORE_LCL_VARS:
+        case GT_UNPIN:
         case GT_STORE_LCL_VAR:
         case GT_STORE_LCL_FLD:
         case GT_STOREIND:
@@ -9163,6 +9164,7 @@ bool GenTree::OperRequiresGlobRefFlag(Compiler* comp) const
     switch (OperGet())
     {
         case GT_STORE_LCL_VARS:
+        case GT_UNPIN:
         {
             const GenTreeStoreLclVars* store = AsStoreLclVars();
             for (unsigned i = 0; i < store->gtCount; i++)
@@ -9267,6 +9269,7 @@ bool GenTree::OperSupportsOrderingSideEffect() const
         case GT_LOCKADD:
         case GT_CMPXCHG:
         case GT_MEMORYBARRIER:
+        case GT_UNPIN:
         // DIV/UDIV/MOD/UMOD support an ordering side effect so that, once assertion
         // propagation proves the divide cannot throw (GTF_DIV_MOD_NO_BY_ZERO for any of
         // them, plus GTF_DIV_MOD_NO_OVERFLOW for the signed ones) and the node would
@@ -12650,6 +12653,7 @@ GenTreeUseEdgeIterator::GenTreeUseEdgeIterator(GenTree* node)
         case GT_COPY:
         case GT_RELOAD:
         case GT_STORE_LCL_VARS:
+        case GT_UNPIN:
         case GT_ARR_LENGTH:
         case GT_MDARR_LENGTH:
         case GT_MDARR_LOWER_BOUND:
@@ -13927,7 +13931,7 @@ void Compiler::gtDispNode(GenTree* tree, IndentStack* indentStack, _In_ _In_opt_
                 }
             }
 
-            if (tree->OperIs(GT_STORE_LCL_VARS))
+            if (tree->OperIs(GT_STORE_LCL_VARS, GT_UNPIN))
             {
                 unsigned count = tree->AsStoreLclVars()->gtCount;
                 printf(" (%u dest%s)", count, count == 1 ? "" : "s");
@@ -15405,7 +15409,7 @@ void Compiler::gtDispTree(GenTree*                    tree,
 #endif
         gtDispCommonEndLine(tree);
 
-        if (tree->OperIs(GT_STORE_LCL_VARS))
+        if (tree->OperIs(GT_STORE_LCL_VARS, GT_UNPIN))
         {
             gtDispStoreLclVarsDestinations(tree->AsStoreLclVars(), indentStack);
         }

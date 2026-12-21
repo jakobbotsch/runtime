@@ -4088,10 +4088,139 @@ public:
     }
 };
 
+#ifdef DEBUG
+//------------------------------------------------------------------------
+// gcVerifyPinnedLocalCoverage: Check available debug home ranges against the
+// GC lifetimes, including register pin qualifiers and stack-home transitions.
+//
+void GCInfo::gcVerifyPinnedLocalCoverage()
+{
+#if defined(TARGET_AMD64) || defined(TARGET_ARM64)
+    if ((m_compiler->lvaEnregPinnedCount == 0) || !m_compiler->opts.compDbgInfo)
+    {
+        return;
+    }
+
+    emitter* emit = m_compiler->GetEmitter();
+    for (unsigned num = 0; num < m_compiler->info.compLocalsCount; num++)
+    {
+        LclVarDsc* dsc = m_compiler->lvaGetDesc(num);
+        if (!dsc->lvEnregPinned || !dsc->lvTracked)
+        {
+            continue;
+        }
+
+        CodeGenInterface::VariableLiveKeeper::LiveRangeList* ranges =
+            m_compiler->codeGen->getVariableLiveKeeper()->getLiveRangesForVarForBody(num);
+        for (const CodeGenInterface::VariableLiveKeeper::VariableLiveRange& range : *ranges)
+        {
+            unsigned start = range.m_StartEmitLocation.CodeOffset(emit);
+            unsigned end   = range.m_EndEmitLocation.CodeOffset(emit);
+            if (start >= end)
+            {
+                continue;
+            }
+
+            if (m_compiler->codeGen->GetInterruptible())
+            {
+                for (regPtrDsc* call = gcRegPtrList; call != nullptr; call = call->rpdNext)
+                {
+                    if (call->rpdIsCallInstr() && (call->rpdOffs == end) &&
+                        ((call->rpdOffs - call->rpdCallInstrSize) >= start))
+                    {
+                        // A non-leaf frame is scanned at the return PC, before
+                        // any zero-code lifetime termination there has executed.
+                        end++;
+                        break;
+                    }
+                }
+            }
+
+            if (range.m_VarLocation.vlType == CodeGenInterface::VLT_STK)
+            {
+                unsigned covered = start;
+                for (varPtrDsc* slot = gcVarPtrList; slot != nullptr; slot = slot->vpdNext)
+                {
+                    if ((static_cast<int>(slot->vpdVarNum & ~OFFSET_MASK) == dsc->GetStackOffset()) &&
+                        ((slot->vpdVarNum & pinned_OFFSET_FLAG) != 0) && (slot->vpdBegOfs <= covered))
+                    {
+                        covered = max(covered, slot->vpdEndOfs);
+                    }
+                }
+                assert(covered >= end);
+                continue;
+            }
+
+            assert(range.m_VarLocation.vlType == CodeGenInterface::VLT_REG);
+            regMaskSmall home = static_cast<regMaskSmall>(genRegMask(range.m_VarLocation.vlReg.vlrReg));
+            if (m_compiler->codeGen->GetInterruptible())
+            {
+                bool     live     = false;
+                unsigned position = 0;
+                JITDUMP("Verify pinned V%02u in %s [0x%X,0x%X)\n", num, getRegName(range.m_VarLocation.vlReg.vlrReg),
+                        start, end);
+                for (regPtrDsc* slot = gcRegPtrList; slot != nullptr; slot = slot->rpdNext)
+                {
+                    if (slot->rpdArg)
+                    {
+                        continue;
+                    }
+                    if ((position < end) && (slot->rpdOffs > start) && (slot->rpdOffs > position))
+                    {
+                        assert(live);
+                    }
+                    position = slot->rpdOffs;
+                    if (position >= end)
+                    {
+                        break;
+                    }
+                    if ((slot->rpdCompiler.rpdDel & home) != 0)
+                    {
+                        live = false;
+                        JITDUMP("  death at 0x%X\n", position);
+                    }
+                    if ((slot->rpdCompiler.rpdAdd & home) != 0)
+                    {
+                        live = (slot->rpdPinnedMask & home) != 0;
+                        JITDUMP("  birth at 0x%X, pinned %u\n", position, live);
+                    }
+                }
+                assert((position >= end) || live);
+            }
+            else
+            {
+                for (CallDsc* call = gcCallDescList; call != nullptr; call = call->cdNext)
+                {
+                    unsigned offset = call->cdOffs - call->cdCallInstrSize;
+                    assert((offset < start) || (offset >= end) || ((call->cdPinnedRegs & home) != 0));
+                }
+                for (regPtrDsc* call = gcRegPtrList; call != nullptr; call = call->rpdNext)
+                {
+                    if (call->rpdIsCallInstr())
+                    {
+                        unsigned offset = call->rpdOffs - call->rpdCallInstrSize;
+                        assert((offset < start) || (offset >= end) ||
+                               (((call->rpdCallPinnedRegs << REG_INT_FIRST) & home) != 0));
+                    }
+                }
+            }
+        }
+    }
+#endif
+}
+#endif // DEBUG
+
 void GCInfo::gcMakeRegPtrTable(
     GcInfoEncoder* gcInfoEncoder, unsigned codeSize, unsigned prologSize, MakeRegPtrMode mode, unsigned* callCntRef)
 {
     GCENCODER_WITH_LOGGING(gcInfoEncoderWithLog, gcInfoEncoder);
+
+#ifdef DEBUG
+    if (mode == MAKE_REG_PTR_MODE_DO_WORK)
+    {
+        gcVerifyPinnedLocalCoverage();
+    }
+#endif
 
     // TODO-WASM: Enable tracked GC slots for precise GC
 #ifdef TARGET_WASMARCH
@@ -4132,7 +4261,7 @@ void GCInfo::gcMakeRegPtrTable(
             if (!varDsc->lvIsParam)
             {
                 // If it is pinned, it must be an untracked local.
-                assert(!varDsc->lvPinned || !varDsc->lvTracked);
+                assert(!varDsc->lvPinned || !varDsc->lvTracked || varDsc->lvEnregPinned);
 
                 // When noTrackedGCSlots is true (e.g. on wasm) tracked on-frame GC vars
                 // must be reported here as untracked, since gcVarPtrList is not populated.
@@ -4433,7 +4562,7 @@ void GCInfo::gcMakeRegPtrTable(
                     byRefMask = regMask;
                 }
                 gcInfoRecordGCRegStateChange(gcInfoEncoder, mode, genRegPtrTemp->rpdOffs, regMask, GC_SLOT_DEAD,
-                                             byRefMask, &ptrRegs);
+                                             byRefMask, &ptrRegs, genRegPtrTemp->rpdPinnedMask);
 
                 // Record any registers that are becoming live.
                 regMask   = genRegPtrTemp->rpdCompiler.rpdAdd & ~ptrRegs;
@@ -4445,7 +4574,7 @@ void GCInfo::gcMakeRegPtrTable(
                     byRefMask = regMask;
                 }
                 gcInfoRecordGCRegStateChange(gcInfoEncoder, mode, genRegPtrTemp->rpdOffs, regMask, GC_SLOT_LIVE,
-                                             byRefMask, &ptrRegs);
+                                             byRefMask, &ptrRegs, genRegPtrTemp->rpdPinnedMask);
             }
         }
 
@@ -4558,10 +4687,10 @@ void GCInfo::gcMakeRegPtrTable(
 
                 // Record that these registers are live before the call...
                 gcInfoRecordGCRegStateChange(gcInfoEncoder, mode, callOffset, regMask, GC_SLOT_LIVE, byrefRegMask,
-                                             nullptr);
+                                             nullptr, call->cdPinnedRegs);
                 // ...and dead after.
                 gcInfoRecordGCRegStateChange(gcInfoEncoder, mode, nextOffset, regMask, GC_SLOT_DEAD, byrefRegMask,
-                                             nullptr);
+                                             nullptr, call->cdPinnedRegs);
             }
         }
         // Make sure we've recorded the expected number of calls
@@ -4630,9 +4759,11 @@ void GCInfo::gcMakeRegPtrTable(
                     // Tell the GCInfo encoder about these registers.  We say that the registers become live
                     // before the call instruction, and dead after.
                     gcInfoRecordGCRegStateChange(gcInfoEncoder, mode, callOffset, regMask, GC_SLOT_LIVE, byrefRegMask,
-                                                 nullptr);
+                                                 nullptr,
+                                                 regMaskSmall(genRegPtrTemp->rpdCallPinnedRegs << REG_INT_FIRST));
                     gcInfoRecordGCRegStateChange(gcInfoEncoder, mode, genRegPtrTemp->rpdOffs, regMask, GC_SLOT_DEAD,
-                                                 byrefRegMask, nullptr);
+                                                 byrefRegMask, nullptr,
+                                                 regMaskSmall(genRegPtrTemp->rpdCallPinnedRegs << REG_INT_FIRST));
 
                     // Also remember the call site.
                     if (mode == MAKE_REG_PTR_MODE_DO_WORK)
@@ -4666,11 +4797,13 @@ void GCInfo::gcInfoRecordGCRegStateChange(GcInfoEncoder* gcInfoEncoder,
                                           regMaskSmall   regMask,
                                           GcSlotState    newState,
                                           regMaskSmall   byRefMask,
-                                          regMaskSmall*  pPtrRegs)
+                                          regMaskSmall*  pPtrRegs,
+                                          regMaskSmall   pinnedMask)
 {
 #if HAS_FIXED_REGISTER_SET
     // Precondition: byRefMask is a subset of regMask.
     assert((byRefMask & ~regMask) == 0);
+    assert((pinnedMask & regMask & ~byRefMask) == 0);
 
     GCENCODER_WITH_LOGGING(gcInfoEncoderWithLog, gcInfoEncoder);
 
@@ -4703,6 +4836,10 @@ void GCInfo::gcInfoRecordGCRegStateChange(GcInfoEncoder* gcInfoEncoder,
         if ((tmpMask & byRefMask) != 0)
         {
             regFlags = (GcSlotFlags)(regFlags | GC_SLOT_INTERIOR);
+        }
+        if ((tmpMask & pinnedMask) != 0)
+        {
+            regFlags = (GcSlotFlags)(regFlags | GC_SLOT_PINNED);
         }
 
         assert(regNum == (regNumberSmall)regNum);

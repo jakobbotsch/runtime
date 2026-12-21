@@ -250,8 +250,9 @@ void CodeGen::genCodeForBlock(BasicBlock* block)
     // Figure out which registers hold variables on entry to this block
 
     regSet.ClearMaskVars();
-    gcInfo.gcRegGCrefSetCur = RBM_NONE;
-    gcInfo.gcRegByrefSetCur = RBM_NONE;
+    gcInfo.gcRegGCrefSetCur  = RBM_NONE;
+    gcInfo.gcRegByrefSetCur  = RBM_NONE;
+    gcInfo.gcRegPinnedSetCur = RBM_NONE;
 
     m_compiler->m_regAlloc->recordVarLocationsAtStartOfBB(block);
 
@@ -288,6 +289,10 @@ void CodeGen::genCodeForBlock(BasicBlock* block)
             else if (varDsc->lvType == TYP_BYREF)
             {
                 newRegByrefSet |= varDsc->lvRegMask();
+                if (varDsc->lvEnregPinned)
+                {
+                    gcInfo.gcRegPinnedSetCur |= varDsc->lvRegMask();
+                }
             }
             if (!varDsc->IsAlwaysAliveInMemory())
             {
@@ -555,6 +560,8 @@ void CodeGen::genCodeForBlock(BasicBlock* block)
         {
             genConsumeReg(node);
         }
+        bool pinDef = node->OperIs(GT_STORE_LCL_VAR) && m_compiler->lvaGetDesc(node->AsLclVar())->lvEnregPinned;
+        genSyncPinnedLocals(pinDef);
     } // end for each node in block
 
 #ifdef DEBUG
@@ -1179,6 +1186,10 @@ void CodeGen::genSpillVar(GenTree* tree, unsigned varNum, GenTreeFlags& flags)
         // "SiVarLoc" constructor uses the "LclVarDsc" of the variable.
         varLiveKeeper->siUpdateVariableLiveRange(varDsc, varNum);
     }
+    if (varDsc->lvEnregPinned)
+    {
+        genSyncPinnedLocals(true);
+    }
 }
 
 #endif // HAS_FIXED_REGISTER_SET
@@ -1272,6 +1283,10 @@ void CodeGen::genUnspillLocal(
     }
 
     gcInfo.gcMarkRegPtrVal(regNum, type);
+    if (varDsc->lvEnregPinned)
+    {
+        genSyncPinnedLocals(true);
+    }
 }
 
 //------------------------------------------------------------------------
@@ -2160,9 +2175,79 @@ void CodeGen::genProduceReg(GenTree* tree)
         }
     }
 #endif // EMIT_GENERATE_GCINFO
+    genSyncPinnedLocals();
+}
+
+//------------------------------------------------------------------------
+// genSyncPinnedLocals: Commit changes of pinned local homes to the emitter.
+//
+// Arguments:
+//    forceBoundary - Also commit a stack-home birth, move, or lifetime end.
+//
+// Notes:
+//    Instruction GC attributes describe ordinary byrefs. A boundary immediately
+//    after a home-changing instruction makes its pinning state effective at the
+//    same native offset, without pinning copies used as temporary values.
+//
+void CodeGen::genSyncPinnedLocals(bool forceBoundary)
+{
+#if defined(TARGET_AMD64) || defined(TARGET_ARM64)
+    if (m_compiler->lvaEnregPinnedCount == 0)
+    {
+        return;
+    }
+
+    regMaskTP       pinnedRegs = RBM_NONE;
+    VarSetOps::Iter iter(m_compiler, m_compiler->compCurLife);
+    unsigned        index;
+    while (iter.NextElem(&index))
+    {
+        LclVarDsc* dsc = m_compiler->lvaGetDescByTrackedIndex(index);
+        if (dsc->lvEnregPinned && dsc->lvIsInReg())
+        {
+            pinnedRegs |= dsc->lvRegMask();
+        }
+    }
+
+    if (forceBoundary || (pinnedRegs != gcInfo.gcRegPinnedSetCur) ||
+        ((pinnedRegs & ~gcInfo.gcRegByrefSetCur) != RBM_NONE))
+    {
+        gcInfo.gcRegPinnedSetCur = pinnedRegs;
+        gcInfo.gcMarkRegSetByref(pinnedRegs);
+        genDefineTempLabel(genCreateTempLabel());
+    }
+#endif
 }
 
 #ifndef TARGET_WASMARCH
+//------------------------------------------------------------------------
+// genUnpin: End a pin lifetime, including when allocation fell back to memory.
+//
+void CodeGen::genUnpin(GenTreeStoreLclVars* unpin)
+{
+    unsigned   num = unpin->GetDestination(0).LclNum;
+    LclVarDsc* dsc = m_compiler->lvaGetDesc(num);
+    if (dsc->lvIsRegCandidate() && GetInterruptible() && GetEmitter()->emitLastInsIsCallWithGC())
+    {
+        // A suspended caller is scanned at the return PC. Keep the pin live
+        // there until the callee has actually returned and UNPIN executes.
+        GetEmitter()->emitIns(INS_nop);
+    }
+    genConsumeRegs(unpin->Data());
+    genUpdateLife(unpin);
+    if (!dsc->lvIsRegCandidate())
+    {
+#ifdef TARGET_AMD64
+        GetEmitter()->emitIns_S_I(INS_mov, EA_PTRSIZE, num, 0, 0);
+#elif defined(TARGET_ARM64)
+        GetEmitter()->emitIns_S_R(INS_str, EA_PTRSIZE, REG_ZR, num, 0);
+#else
+        unreached();
+#endif
+    }
+    genSyncPinnedLocals(true);
+}
+
 // transfer gc/byref status of src reg to dst reg
 void CodeGen::genTransferRegGCState(regNumber dst, regNumber src)
 {

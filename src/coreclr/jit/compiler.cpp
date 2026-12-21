@@ -4998,6 +4998,8 @@ void Compiler::compCompile(void** methodCodePtr, uint32_t* methodCodeSize, JitFl
 
     fgNodeThreading = NodeThreading::LIR;
 
+    DoPhase(this, PHASE_ENREGISTER_PINS, &Compiler::fgEnregisterPinnedLocals);
+
     // Enable this to gather statistical data such as
     // call and register argument info, flowgraph and loop info, etc.
     compJitStats();

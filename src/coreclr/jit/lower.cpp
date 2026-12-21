@@ -657,6 +657,7 @@ GenTree* Lowering::LowerNode(GenTree* node)
 #endif
 
         case GT_KEEPALIVE:
+        case GT_UNPIN:
             node->gtGetOp1()->SetRegOptional();
             break;
 

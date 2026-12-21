@@ -1272,6 +1272,8 @@ protected:
     void genMultiRegStoreToSIMDLocal(GenTreeLclVar* lclNode);
     void genMultiRegStoreToLocal(GenTreeLclVar* lclNode);
     void genStoreLclVars(GenTreeStoreLclVars* store);
+    void genUnpin(GenTreeStoreLclVars* unpin);
+    void genSyncPinnedLocals(bool forceBoundary = false);
 
     // Codegen for multi-register struct returns.
     bool isStructReturn(GenTree* treeNode);

@@ -44,6 +44,10 @@ GTNODE(LCL_ADDR         , GenTreeLclFld      ,0,0,GTK_LEAF)             // local
 //   - Each destination has a type that can be captured from its source register.
 GTNODE(STORE_LCL_VARS   , GenTreeStoreLclVars,0,1,GTK_UNOP|GTK_EXOP|GTK_NOVALUE|GTK_STORE)
 
+// Uses the old pin, then defines one unspecified, non-pinned value.
+// The destination is always dead. This is not a local store and must not be deleted or moved.
+GTNODE(UNPIN            , GenTreeStoreLclVars,0,1,GTK_UNOP|GTK_EXOP|GTK_NOVALUE|GTK_STORE|DBK_NOTHIR)
+
 //-----------------------------------------------------------------------------
 //  Leaf nodes (i.e. these nodes have no sub-operands):
 //-----------------------------------------------------------------------------

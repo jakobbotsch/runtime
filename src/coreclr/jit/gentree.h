@@ -1774,7 +1774,7 @@ public:
 
     bool OperIsSsaDef() const
     {
-        return OperIsLocalStore() || OperIs(GT_CALL, GT_STORE_LCL_VARS);
+        return OperIsLocalStore() || OperIs(GT_CALL, GT_STORE_LCL_VARS, GT_UNPIN);
     }
 
     static bool OperIsHWIntrinsic(genTreeOps gtOper)
@@ -4052,13 +4052,18 @@ struct GenTreeStoreLclVars : public GenTreeUnOp
     Destination* gtDestinations;
     unsigned     gtCount;
 
-    GenTreeStoreLclVars(GenTree* source, Destination* destinations, unsigned count)
-        : GenTreeUnOp(GT_STORE_LCL_VARS, TYP_VOID, source)
+    GenTreeStoreLclVars(GenTree* source, Destination* destinations, unsigned count, genTreeOps oper = GT_STORE_LCL_VARS)
+        : GenTreeUnOp(oper, TYP_VOID, source)
         , gtDestinations(destinations)
         , gtCount(count)
     {
         assert(count > 0);
+        assert((oper == GT_STORE_LCL_VARS) || ((oper == GT_UNPIN) && (count == 1)));
         gtFlags |= GTF_ASG | GTF_VAR_DEF;
+        if (oper == GT_UNPIN)
+        {
+            gtFlags |= GTF_ORDER_SIDEEFF;
+        }
     }
 
     GenTree*& Data()
@@ -10213,7 +10218,7 @@ inline GenTree* GenTree::gtGetOp2IfPresent() const
 inline GenTree*& GenTree::Data()
 {
     assert(OperIsStore());
-    if (OperIs(GT_STORE_LCL_VARS))
+    if (OperIs(GT_STORE_LCL_VARS, GT_UNPIN))
     {
         return AsStoreLclVars()->Data();
     }
@@ -10568,7 +10573,7 @@ inline GenTreeFlags GenTree::GetLastUseBit(int fieldIndex) const
 //
 inline bool GenTree::IsLastUse(int fieldIndex) const
 {
-    if (OperIs(GT_STORE_LCL_VARS))
+    if (OperIs(GT_STORE_LCL_VARS, GT_UNPIN))
     {
         return (AsStoreLclVars()->GetDestination(fieldIndex).Flags & GTF_VAR_DEATH) != 0;
     }
@@ -10587,7 +10592,7 @@ inline bool GenTree::IsLastUse(int fieldIndex) const
 //
 inline bool GenTree::HasLastUse() const
 {
-    if (OperIs(GT_STORE_LCL_VARS))
+    if (OperIs(GT_STORE_LCL_VARS, GT_UNPIN))
     {
         for (unsigned i = 0; i < AsStoreLclVars()->gtCount; i++)
         {
@@ -10613,7 +10618,7 @@ inline bool GenTree::HasLastUse() const
 //
 inline void GenTree::SetLastUse(int fieldIndex)
 {
-    if (OperIs(GT_STORE_LCL_VARS))
+    if (OperIs(GT_STORE_LCL_VARS, GT_UNPIN))
     {
         AsStoreLclVars()->GetDestination(fieldIndex).Flags |= GTF_VAR_DEATH;
         return;
@@ -10632,7 +10637,7 @@ inline void GenTree::SetLastUse(int fieldIndex)
 //
 inline void GenTree::ClearLastUse(int fieldIndex)
 {
-    if (OperIs(GT_STORE_LCL_VARS))
+    if (OperIs(GT_STORE_LCL_VARS, GT_UNPIN))
     {
         AsStoreLclVars()->GetDestination(fieldIndex).Flags &= ~GTF_VAR_DEATH;
         return;

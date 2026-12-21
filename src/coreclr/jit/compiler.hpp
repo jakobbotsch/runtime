@@ -4652,6 +4652,10 @@ struct StoreLclVarsDef
 
     ValueSize GetStoreSize(Compiler* compiler) const
     {
+        if (m_store->OperIs(GT_UNPIN))
+        {
+            return compiler->lvaLclValueSize(GetLclNum());
+        }
         return ValueSize(m_store->Data()->GetLayout(compiler)->GetSize());
     }
 };
@@ -4994,7 +4998,7 @@ GenTree::VisitResult GenTree::VisitLogicalLocalDefs(Compiler* comp, TVisitor vis
 template <typename TVisitor>
 GenTree::VisitResult GenTree::VisitLogicalLocalDefsInternal(Compiler* comp, TVisitor visitor)
 {
-    if (OperIs(GT_STORE_LCL_VARS))
+    if (OperIs(GT_STORE_LCL_VARS, GT_UNPIN))
     {
         GenTreeStoreLclVars* store = AsStoreLclVars();
         for (unsigned i = 0; i < store->gtCount; i++)

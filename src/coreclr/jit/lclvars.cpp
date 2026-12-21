@@ -3249,7 +3249,7 @@ void Compiler::lvaMarkLclRefs(GenTree* tree, BasicBlock* block, Statement* stmt)
 {
     const weight_t weight = block->getBBWeight(this);
 
-    if (tree->OperIs(GT_STORE_LCL_VARS))
+    if (tree->OperIs(GT_STORE_LCL_VARS, GT_UNPIN))
     {
         tree->VisitLogicalLocalDefs(this, [=](const auto& def) {
             LclVarDsc* dsc = lvaGetDesc(def.GetLclNum());
@@ -3396,6 +3396,390 @@ void Compiler::lvaMarkLclRefs(GenTree* tree, BasicBlock* block, Statement* stmt)
     assert(tree->TypeIs(varDsc->TypeGet(), genActualType(varDsc)) ||
            (tree->TypeIs(TYP_BYREF) && varDsc->TypeIs(TYP_I_IMPL)) || // Created by inliner substitution.
            (tree->TypeIs(TYP_INT) && varDsc->TypeIs(TYP_LONG)));      // Created by "optNarrowTree".
+}
+
+//------------------------------------------------------------------------
+// fgEnregisterPinnedLocals: Make the lifetime of simple byref pins explicit in LIR.
+//
+// Returns:
+//    MODIFIED_EVERYTHING if at least one local was transformed.
+//
+// Notes:
+//    Analysis precedes all rewrites for each pin. A mixed active/inactive state
+//    is not sufficient proof to introduce a pin use, including at a return.
+//
+PhaseStatus Compiler::fgEnregisterPinnedLocals()
+{
+#if (defined(TARGET_AMD64) || defined(TARGET_ARM64)) && !defined(JIT32_GCENCODER)
+    if (!opts.OptimizationEnabled() || opts.IsOSR() || compIsAsync() || (compHndBBtabCount != 0) ||
+        (JitConfig.JitEnregPinnedLocals() == 0))
+    {
+        return PhaseStatus::MODIFIED_NOTHING;
+    }
+
+    bool hasPinnedByrefs = false;
+    for (unsigned num = 0; num < lvaCount; num++)
+    {
+        LclVarDsc* dsc = lvaGetDesc(num);
+        hasPinnedByrefs |= dsc->lvPinned && dsc->TypeIs(TYP_BYREF) && !dsc->IsAddressExposed() && !dsc->lvIsParam &&
+                           !dsc->lvImplicitlyReferenced;
+    }
+    if (!hasPinnedByrefs)
+    {
+        return PhaseStatus::MODIFIED_NOTHING;
+    }
+
+    struct LocalInfo
+    {
+        GenTree*    Def       = nullptr;
+        BasicBlock* Block     = nullptr;
+        unsigned    DefCount  = 0;
+        unsigned    ReadCount = 0;
+        GenTree*    Read      = nullptr;
+        bool        Unusual   = false;
+    };
+
+    LocalInfo* locals = new (this, CMK_LvaTable) LocalInfo[lvaCount];
+    for (BasicBlock* const block : Blocks())
+    {
+        for (GenTree* node : LIR::AsRange(block))
+        {
+            if (node->OperIs(GT_LCL_VAR))
+            {
+                unsigned   num   = node->AsLclVar()->GetLclNum();
+                LocalInfo& local = locals[num];
+                local.ReadCount++;
+                local.Read = node;
+                local.Unusual |= lvaGetDesc(num)->TypeIs(TYP_I_IMPL) && !node->TypeIs(TYP_I_IMPL);
+            }
+            else if (node->OperIs(GT_STORE_LCL_VAR))
+            {
+                unsigned   num     = node->AsLclVar()->GetLclNum();
+                LocalInfo& local   = locals[num];
+                GenTree*   data    = node->AsLclVar()->Data();
+                bool       isClear = lvaGetDesc(num)->lvPinned && data->IsIntegralConst(0);
+                if (!isClear)
+                {
+                    local.DefCount++;
+                    local.Def   = node;
+                    local.Block = block;
+                }
+            }
+            else
+            {
+                if (node->OperIsAnyLocal())
+                {
+                    locals[node->AsLclVarCommon()->GetLclNum()].Unusual = true;
+                }
+                auto rejectDef = [&](const auto& def) {
+                    locals[def.GetLclNum()].Unusual = true;
+                    return GenTree::VisitResult::Continue;
+                };
+                node->VisitLogicalLocalDefs(this, rejectDef);
+            }
+        }
+    }
+
+    for (unsigned pinNum = 0; pinNum < lvaCount; pinNum++)
+    {
+        LclVarDsc* pinDsc = lvaGetDesc(pinNum);
+        LocalInfo& pin    = locals[pinNum];
+        if (!pinDsc->lvPinned || !pinDsc->TypeIs(TYP_BYREF) || pinDsc->IsAddressExposed() || pinDsc->lvIsParam ||
+            pinDsc->lvImplicitlyReferenced || pin.Unusual || (pin.DefCount != 1) || (pin.ReadCount > 1))
+        {
+            continue;
+        }
+
+        unsigned pointerNum    = BAD_VAR_NUM;
+        GenTree* expression    = nullptr;
+        GenTree* pointerOffset = nullptr;
+        GenTree* pinValue      = pin.Def->AsLclVar()->Data();
+        ValueNum pinVN         = pinValue->gtVNPair.GetConservative();
+        for (unsigned num = 0; num < lvaCount; num++)
+        {
+            LocalInfo& local = locals[num];
+            LclVarDsc* dsc   = lvaGetDesc(num);
+            if ((local.DefCount != 1) || local.Unusual || dsc->IsAddressExposed() || dsc->lvIsParam ||
+                dsc->lvImplicitlyReferenced || !dsc->TypeIs(TYP_I_IMPL))
+            {
+                continue;
+            }
+
+            GenTree* data   = local.Def->AsLclVar()->Data();
+            GenTree* base   = data;
+            GenTree* offset = nullptr;
+            for (unsigned depth = 0; depth < lvaCount; depth++)
+            {
+                if ((offset == nullptr) && base->OperIs(GT_ADD) && base->TypeIs(TYP_I_IMPL) && !base->gtOverflow())
+                {
+                    GenTree* addend    = base->gtGetOp2();
+                    bool     invariant = addend->IsCnsIntOrI();
+                    if (addend->OperIs(GT_LCL_VAR) && addend->TypeIs(TYP_I_IMPL))
+                    {
+                        unsigned   addendNum = addend->AsLclVar()->GetLclNum();
+                        LclVarDsc* addendDsc = lvaGetDesc(addendNum);
+                        invariant            = (addendDsc->TypeGet() == TYP_I_IMPL) && !locals[addendNum].Unusual &&
+                                    (locals[addendNum].DefCount <= 1) && !addendDsc->IsAddressExposed() &&
+                                    !addendDsc->lvImplicitlyReferenced;
+                    }
+                    if (invariant)
+                    {
+                        offset = addend;
+                        base   = base->gtGetOp1();
+                    }
+                }
+                if (base->OperIs(GT_CAST) && base->TypeIs(TYP_I_IMPL) && !base->gtOverflow())
+                {
+                    base = base->AsCast()->CastOp();
+                }
+                if (!base->OperIs(GT_LCL_VAR) || !base->TypeIs(TYP_I_IMPL))
+                {
+                    break;
+                }
+
+                unsigned   copyNum = base->AsLclVar()->GetLclNum();
+                LocalInfo& copy    = locals[copyNum];
+                if (copy.Unusual || (copy.DefCount != 1) || (copy.Block != local.Block) ||
+                    lvaGetDesc(copyNum)->IsAddressExposed() || !copy.Def->Precedes(base))
+                {
+                    break;
+                }
+                base = copy.Def->AsLclVar()->Data();
+            }
+            ValueNum baseVN    = base->gtVNPair.GetConservative();
+            bool     sameValue = (base == pin.Read) ||
+                             ((pinVN != ValueNumStore::NoVN) && (baseVN != ValueNumStore::NoVN) && (baseVN == pinVN));
+            if (sameValue && (base->gtFlags & GTF_ALL_EFFECT) == 0 &&
+                (data->TypeIs(TYP_I_IMPL) || (offset == nullptr && data->TypeIs(TYP_BYREF))))
+            {
+                pointerNum    = num;
+                pointerOffset = offset;
+                break;
+            }
+        }
+        if (pointerNum == BAD_VAR_NUM)
+        {
+            if (pin.Read == nullptr)
+            {
+                continue;
+            }
+            bool nativeUse = pin.Read->TypeIs(TYP_I_IMPL);
+            for (BasicBlock* const block : Blocks())
+            {
+                LIR::Use use;
+                if (LIR::AsRange(block).TryGetUse(pin.Read, &use))
+                {
+                    GenTree* user = use.User();
+                    nativeUse |= user->OperIs(GT_CAST) && user->TypeIs(TYP_I_IMPL) && !user->gtOverflow();
+                    break;
+                }
+            }
+            if (!nativeUse)
+            {
+                continue;
+            }
+        }
+
+        // States are sets of possible execution states. Defining the pin and
+        // clearing it are kills, while the pointer definition makes its value
+        // available for propagation.
+        const unsigned inactive   = 1;
+        const unsigned pinned     = 2;
+        const unsigned available  = 4;
+        const unsigned active     = pinned | available;
+        unsigned*      in         = new (this, CMK_LvaTable) unsigned[fgBBNumMax + 1]();
+        unsigned*      out        = new (this, CMK_LvaTable) unsigned[fgBBNumMax + 1]();
+        GenTree*       pointerDef = pointerNum == BAD_VAR_NUM ? nullptr : locals[pointerNum].Def;
+        GenTree*       offsetDef  = pointerOffset != nullptr && pointerOffset->OperIs(GT_LCL_VAR)
+                                        ? locals[pointerOffset->AsLclVar()->GetLclNum()].Def
+                                        : nullptr;
+        bool           changed;
+        do
+        {
+            changed = false;
+            for (BasicBlock* const block : Blocks())
+            {
+                unsigned state = block == fgFirstBB ? inactive : 0;
+                for (FlowEdge* const edge : block->PredEdges())
+                {
+                    state |= out[edge->getSourceBlock()->bbNum];
+                }
+                in[block->bbNum] = state;
+                for (GenTree* node : LIR::AsRange(block))
+                {
+                    if (node == pin.Def)
+                    {
+                        state = pinned;
+                    }
+                    else if (node == pointerDef)
+                    {
+                        state = ((state & active) != 0 ? available : 0) | (state & inactive);
+                    }
+                    else if (node->OperIs(GT_STORE_LCL_VAR) && (node->AsLclVar()->GetLclNum() == pinNum))
+                    {
+                        state = inactive;
+                    }
+                }
+                if (out[block->bbNum] != state)
+                {
+                    out[block->bbNum] = state;
+                    changed           = true;
+                }
+            }
+        } while (changed);
+
+        bool                        valid = true;
+        jitstd::vector<BasicBlock*> mixedReturns(getAllocator(CMK_LvaTable));
+        for (BasicBlock* const block : Blocks())
+        {
+            unsigned state = in[block->bbNum];
+            for (GenTree* node : LIR::AsRange(block))
+            {
+                if (node == pin.Def)
+                {
+                    state = pinned;
+                }
+                else if (node == offsetDef)
+                {
+                    valid &= (state & active) == 0;
+                }
+                else if (node == pin.Read)
+                {
+                    valid &= (state != 0) && ((state & inactive) == 0);
+                }
+                else if (node == pointerDef)
+                {
+                    valid &= (state != 0) && ((state & inactive) == 0);
+                    state = available;
+                }
+                else if (node->OperIs(GT_STORE_LCL_VAR) && (node->AsLclVar()->GetLclNum() == pinNum))
+                {
+                    valid &= ((state & active) == 0) || ((state & inactive) == 0);
+                    state = inactive;
+                }
+            }
+            if ((state & active) != 0)
+            {
+                valid &= !block->KindIs(BBJ_THROW);
+                if ((state & inactive) != 0)
+                {
+                    // A shared constant return may join a return inside fixed
+                    // with one reached after the clear. End the active lifetime
+                    // on its incoming edges, not on the already-cleared paths.
+                    bool constantReturn = block->KindIs(BBJ_RETURN);
+                    for (GenTree* node : LIR::AsRange(block))
+                    {
+                        constantReturn &= node->OperIs(GT_IL_OFFSET, GT_CNS_INT, GT_RETURN);
+                    }
+                    for (FlowEdge* const edge : block->PredEdges())
+                    {
+                        unsigned predState = out[edge->getSourceBlock()->bbNum];
+                        constantReturn &= ((predState & active) == 0) || ((predState & inactive) == 0);
+                        constantReturn &= !edge->getSourceBlock()->KindIs(BBJ_SWITCH);
+                    }
+                    valid &= constantReturn;
+                    mixedReturns.push_back(block);
+                }
+            }
+        }
+        if (!valid)
+        {
+            continue;
+        }
+
+        if (pointerNum != BAD_VAR_NUM)
+        {
+            expression = gtNewCastNode(TYP_I_IMPL, gtNewLclvNode(pinNum, TYP_BYREF), false, TYP_I_IMPL);
+            if (pointerOffset != nullptr)
+            {
+                expression = gtNewOperNode(GT_ADD, TYP_I_IMPL, expression, gtCloneExpr(pointerOffset));
+            }
+        }
+
+        auto newUnpin = [&]() {
+            GenTree*                          use  = gtNewLclvNode(pinNum, TYP_BYREF);
+            GenTreeStoreLclVars::Destination* dest = new (this, CMK_ASTNode) GenTreeStoreLclVars::Destination;
+            dest->LclNum                           = pinNum;
+            dest->Flags |= GTF_VAR_DEATH;
+            return new (this, GT_UNPIN) GenTreeStoreLclVars(use, dest, 1, GT_UNPIN);
+        };
+
+        for (BasicBlock* const block : Blocks())
+        {
+            LIR::Range& range = LIR::AsRange(block);
+            unsigned    state = in[block->bbNum];
+            for (GenTree* node = range.FirstNode(); node != nullptr;)
+            {
+                GenTree* next = node->gtNext;
+                if (node == pin.Def)
+                {
+                    state = pinned;
+                }
+                else if (node == pointerDef)
+                {
+                    state = available;
+                }
+                else if (node->OperIs(GT_STORE_LCL_VAR) && (node->AsLclVar()->GetLclNum() == pinNum))
+                {
+                    if ((state & active) != 0)
+                    {
+                        GenTree* unpin = newUnpin();
+                        range.InsertBefore(node, LIR::SeqTree(this, unpin));
+                        range.Remove(node->AsLclVar()->Data());
+                        range.Remove(node);
+                    }
+                    state = inactive;
+                }
+                else if ((state == available) && node->OperIs(GT_LCL_VAR) &&
+                         (node->AsLclVar()->GetLclNum() == pointerNum))
+                {
+                    LIR::Use use;
+                    if (range.TryGetUse(node, &use))
+                    {
+                        // Keep the cast and all arithmetic native-sized. In particular,
+                        // an address before an object's start must never become a byref.
+                        GenTree* replacement = gtCloneExpr(expression);
+                        range.InsertBefore(node, LIR::SeqTree(this, replacement));
+                        use.ReplaceWith(replacement);
+                        range.Remove(node);
+                    }
+                }
+                node = next;
+            }
+            if (block->KindIs(BBJ_RETURN) && ((out[block->bbNum] & active) != 0) &&
+                ((out[block->bbNum] & inactive) == 0))
+            {
+                // A return inside a fixed block has no IL clear. Keep the pin
+                // live through evaluation of the return value.
+                GenTree* unpin = newUnpin();
+                range.InsertBefore(range.LastNode(), LIR::SeqTree(this, unpin));
+            }
+        }
+        pinDsc->lvEnregPinned = true;
+        lvaEnregPinnedCount++;
+        for (BasicBlock* const block : mixedReturns)
+        {
+            jitstd::vector<BasicBlock*> predecessors(getAllocator(CMK_LvaTable));
+            for (FlowEdge* const edge : block->PredEdges())
+            {
+                BasicBlock* pred = edge->getSourceBlock();
+                if ((out[pred->bbNum] & active) != 0)
+                {
+                    predecessors.push_back(pred);
+                }
+            }
+            for (BasicBlock* const pred : predecessors)
+            {
+                BasicBlock* unpinBlock = fgSplitEdge(pred, block);
+                LIR::AsRange(unpinBlock).InsertAtEnd(LIR::SeqTree(this, newUnpin()));
+            }
+        }
+        JITDUMP("Making the lifetime of pinned V%02u explicit; propagating V%02u\n", pinNum, pointerNum);
+    }
+    return lvaEnregPinnedCount != 0 ? PhaseStatus::MODIFIED_EVERYTHING : PhaseStatus::MODIFIED_NOTHING;
+#else
+    return PhaseStatus::MODIFIED_NOTHING;
+#endif
 }
 
 //------------------------------------------------------------------------
@@ -3721,7 +4105,7 @@ void Compiler::lvaComputePreciseRefCounts(bool isRecompute, bool setSlotNumbers)
             const weight_t weight = block->getBBWeight(this);
             for (GenTree* node : LIR::AsRange(block))
             {
-                if (node->OperIs(GT_STORE_LCL_VARS))
+                if (node->OperIs(GT_STORE_LCL_VARS, GT_UNPIN))
                 {
                     node->VisitLogicalLocalDefs(this, [=](const auto& def) {
                         LclVarDsc* dsc = lvaGetDesc(def.GetLclNum());

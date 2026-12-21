@@ -690,6 +690,10 @@ int LinearScan::BuildNode(GenTree* tree)
             srcCount = BuildStoreLclVars(tree->AsStoreLclVars());
             break;
 
+        case GT_UNPIN:
+            srcCount = BuildUnpin(tree->AsStoreLclVars());
+            break;
+
         case GT_FIELD_LIST:
             // These should always be contained. We don't correctly allocate or
             // generate code for a non-contained GT_FIELD_LIST.

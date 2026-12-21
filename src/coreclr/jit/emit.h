@@ -250,6 +250,7 @@ struct insPlaceholderGroupData
     VARSET_TP               igPhInitGCrefVars;
     regMaskTP               igPhInitGCrefRegs;
     regMaskTP               igPhInitByrefRegs;
+    regMaskTP               igPhInitPinnedRegs;
     VARSET_TP               igPhPrevGCrefVars;
     regMaskTP               igPhPrevGCrefRegs;
     regMaskTP               igPhPrevByrefRegs;
@@ -344,8 +345,9 @@ public:
 #endif                 // EMIT_TRACK_STACK_DEPTH
 
 #if REGMASK_BITS <= 32
-    regMaskSmall igGCregs; // set of registers with live GC refs
-#endif                     // REGMASK_BITS <= 32
+    regMaskSmall igGCregs;     // set of registers with live GC refs
+#endif                         // REGMASK_BITS <= 32
+    regMaskSmall igPinnedRegs; // Pinned local homes at the start of this group.
 
     unsigned char igInsCnt; // # of instructions  in this group
 
@@ -2619,6 +2621,7 @@ protected:
     regPtrDsc* debugPrevRegPtrDsc;
     regMaskTP  debugPrevGCrefRegs;
     regMaskTP  debugPrevByrefRegs;
+    regMaskTP  debugPrevPinnedRegs;
     void       emitDispInsIndent();
     void       emitDispGCDeltaTitle(const char* title);
     void       emitDispGCRegDelta(const char* title, regMaskTP prevRegs, regMaskTP curRegs);
@@ -3028,6 +3031,7 @@ private:
     VARSET_TP emitInitGCrefVars;
     regMaskTP emitInitGCrefRegs;
     regMaskTP emitInitByrefRegs;
+    regMaskTP emitInitPinnedRegs = RBM_NONE;
 
     // If this is set, we ignore comparing emitPrev* and emitInit* to determine
     // whether to save GC state (to save space in the IG), and always save it.
@@ -3055,6 +3059,8 @@ private:
     VARSET_TP emitThisGCrefVars;
     regMaskTP emitThisGCrefRegs; // Current set of registers holding GC references
     regMaskTP emitThisByrefRegs; // Current set of registers holding BYREF references
+    regMaskTP emitThisPinnedRegs = RBM_NONE;
+    void      emitUpdateLivePinnedRegs(regMaskTP regs, BYTE* addr);
 
     bool emitThisGCrefVset; // Is "emitThisGCrefVars" up to date?
 
@@ -3896,9 +3902,10 @@ public:
 #if defined(DEBUG)
         VarSetOps::AssignNoCopy(m_compiler, debugPrevGCrefVars, VarSetOps::MakeEmpty(m_compiler));
         VarSetOps::AssignNoCopy(m_compiler, debugThisGCrefVars, VarSetOps::MakeEmpty(m_compiler));
-        debugPrevRegPtrDsc = nullptr;
-        debugPrevGCrefRegs = RBM_NONE;
-        debugPrevByrefRegs = RBM_NONE;
+        debugPrevRegPtrDsc  = nullptr;
+        debugPrevGCrefRegs  = RBM_NONE;
+        debugPrevByrefRegs  = RBM_NONE;
+        debugPrevPinnedRegs = RBM_NONE;
 #endif
         emitCurIG = nullptr;
     }

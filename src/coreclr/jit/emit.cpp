@@ -1111,7 +1111,8 @@ insGroup* emitter::emitSavIG(bool emitAdd)
 
     if (!(ig->igFlags & IGF_EXTEND))
     {
-        ig->igGCregs = (regMaskSmall)emitInitGCrefRegs;
+        ig->igGCregs     = (regMaskSmall)emitInitGCrefRegs;
+        ig->igPinnedRegs = (regMaskSmall)emitInitPinnedRegs;
     }
 
     if (!emitAdd)
@@ -1392,12 +1393,13 @@ void emitter::emitBegFN(bool hasFramePtr
     assert(VarSetOps::IsEmpty(m_compiler, emitThisGCrefVars));
     assert(VarSetOps::IsEmpty(m_compiler, emitInitGCrefVars));
     assert(VarSetOps::IsEmpty(m_compiler, emitPrevGCrefVars));
-    emitThisGCrefRegs = RBM_NONE;
-    emitInitGCrefRegs = RBM_NONE;
-    emitPrevGCrefRegs = RBM_NONE;
-    emitThisByrefRegs = RBM_NONE;
-    emitInitByrefRegs = RBM_NONE;
-    emitPrevByrefRegs = RBM_NONE;
+    emitThisGCrefRegs  = RBM_NONE;
+    emitInitGCrefRegs  = RBM_NONE;
+    emitPrevGCrefRegs  = RBM_NONE;
+    emitThisByrefRegs  = RBM_NONE;
+    emitInitByrefRegs  = RBM_NONE;
+    emitPrevByrefRegs  = RBM_NONE;
+    emitInitPinnedRegs = emitThisPinnedRegs = RBM_NONE;
 
     emitForceStoreGCState = false;
     emitAddedLabel        = false;
@@ -2035,10 +2037,11 @@ void emitter::emitBegProlog()
     // These were initialized to Empty at the start of compilation.
     VarSetOps::ClearD(m_compiler, emitInitGCrefVars);
     VarSetOps::ClearD(m_compiler, emitPrevGCrefVars);
-    emitInitGCrefRegs = RBM_NONE;
-    emitPrevGCrefRegs = RBM_NONE;
-    emitInitByrefRegs = RBM_NONE;
-    emitPrevByrefRegs = RBM_NONE;
+    emitInitGCrefRegs  = RBM_NONE;
+    emitPrevGCrefRegs  = RBM_NONE;
+    emitInitByrefRegs  = RBM_NONE;
+    emitPrevByrefRegs  = RBM_NONE;
+    emitInitPinnedRegs = emitThisPinnedRegs = RBM_NONE;
 }
 
 /*****************************************************************************
@@ -2120,6 +2123,7 @@ void emitter::emitCreatePlaceholderIG(insGroupPlaceholderType igType,
         VarSetOps::Assign(m_compiler, emitInitGCrefVars, GCvars);
         emitThisGCrefRegs = emitInitGCrefRegs = gcrefRegs;
         emitThisByrefRegs = emitInitByrefRegs = byrefRegs;
+        emitThisPinnedRegs = emitInitPinnedRegs = codeGen->gcInfo.gcRegPinnedSetCur;
     }
 
     /* Convert the group to a placeholder group */
@@ -2153,8 +2157,9 @@ void emitter::emitCreatePlaceholderIG(insGroupPlaceholderType igType,
 
     VarSetOps::AssignNoCopy(m_compiler, igPh->igPhData->igPhInitGCrefVars, VarSetOps::UninitVal());
     VarSetOps::Assign(m_compiler, igPh->igPhData->igPhInitGCrefVars, emitInitGCrefVars);
-    igPh->igPhData->igPhInitGCrefRegs = emitInitGCrefRegs;
-    igPh->igPhData->igPhInitByrefRegs = emitInitByrefRegs;
+    igPh->igPhData->igPhInitGCrefRegs  = emitInitGCrefRegs;
+    igPh->igPhData->igPhInitByrefRegs  = emitInitByrefRegs;
+    igPh->igPhData->igPhInitPinnedRegs = emitInitPinnedRegs;
 
 #if EMITTER_STATS
     emitTotalPhIGcnt += 1;
@@ -2421,6 +2426,7 @@ void emitter::emitBegPrologEpilog(insGroup* igPh)
     VarSetOps::Assign(m_compiler, emitInitGCrefVars, igPh->igPhData->igPhInitGCrefVars);
     emitThisGCrefRegs = emitInitGCrefRegs = igPh->igPhData->igPhInitGCrefRegs;
     emitThisByrefRegs = emitInitByrefRegs = igPh->igPhData->igPhInitByrefRegs;
+    emitThisPinnedRegs = emitInitPinnedRegs = igPh->igPhData->igPhInitPinnedRegs;
 
     // Set the current BB for label creation.
     m_compiler->compCurBB = igPh->igPhData->igPhBB;
@@ -2919,6 +2925,7 @@ void* emitter::emitAddLabel(VARSET_VALARG_TP GCvars, regMaskTP gcrefRegs, regMas
     VarSetOps::Assign(m_compiler, emitInitGCrefVars, GCvars);
     emitThisGCrefRegs = emitInitGCrefRegs = gcrefRegs;
     emitThisByrefRegs = emitInitByrefRegs = byrefRegs;
+    emitThisPinnedRegs = emitInitPinnedRegs = codeGen->gcInfo.gcRegPinnedSetCur;
 
 #ifdef DEBUG
     if (EMIT_GC_VERBOSE)
@@ -3976,8 +3983,41 @@ void emitter::emitDispGCVarDelta()
             printf(" +");
             dumpConvertedVarSet(m_compiler, GCrefVarsAdded);
         }
-        VarSetOps::Assign(m_compiler, debugPrevGCrefVars, debugThisGCrefVars);
         printf("\n");
+
+        if (m_compiler->lvaEnregPinnedCount != 0)
+        {
+            VARSET_TP       pinnedVars(VarSetOps::MakeEmpty(m_compiler));
+            VarSetOps::Iter iter(m_compiler, VarSetOps::Union(m_compiler, debugPrevGCrefVars, debugThisGCrefVars));
+            unsigned        index = 0;
+            while (iter.NextElem(&index))
+            {
+                if (m_compiler->lvaGetDescByTrackedIndex(index)->lvEnregPinned)
+                {
+                    VarSetOps::AddElemD(m_compiler, pinnedVars, index);
+                }
+            }
+
+            VARSET_TP pinnedRemoved(VarSetOps::Intersection(m_compiler, pinnedVars, GCrefVarsRemoved));
+            VARSET_TP pinnedAdded(VarSetOps::Intersection(m_compiler, pinnedVars, GCrefVarsAdded));
+            if (!VarSetOps::IsEmpty(m_compiler, pinnedRemoved) || !VarSetOps::IsEmpty(m_compiler, pinnedAdded))
+            {
+                emitDispGCDeltaTitle("pinned vars");
+                if (!VarSetOps::IsEmpty(m_compiler, pinnedRemoved))
+                {
+                    printf(" -");
+                    dumpConvertedVarSet(m_compiler, pinnedRemoved);
+                }
+                if (!VarSetOps::IsEmpty(m_compiler, pinnedAdded))
+                {
+                    printf(" +");
+                    dumpConvertedVarSet(m_compiler, pinnedAdded);
+                }
+                printf("\n");
+            }
+        }
+
+        VarSetOps::Assign(m_compiler, debugPrevGCrefVars, debugThisGCrefVars);
     }
 }
 
@@ -4041,8 +4081,10 @@ void emitter::emitDispGCInfoDelta()
 {
     emitDispGCRegDelta("gcrRegs", debugPrevGCrefRegs, emitThisGCrefRegs);
     emitDispGCRegDelta("byrRegs", debugPrevByrefRegs, emitThisByrefRegs);
-    debugPrevGCrefRegs = emitThisGCrefRegs;
-    debugPrevByrefRegs = emitThisByrefRegs;
+    emitDispGCRegDelta("pinRegs", debugPrevPinnedRegs, emitThisPinnedRegs);
+    debugPrevGCrefRegs  = emitThisGCrefRegs;
+    debugPrevByrefRegs  = emitThisByrefRegs;
+    debugPrevPinnedRegs = emitThisPinnedRegs;
     emitDispGCVarDelta();
     emitDispRegPtrListDelta();
 }
@@ -4239,6 +4281,14 @@ void emitter::emitDispIG(insGroup* ig, bool displayFunc, bool displayInstruction
             separator = ", ";
         }
 
+        if (!(ig->igFlags & IGF_EXTEND) && (ig->igPinnedRegs != RBM_NONE))
+        {
+            printf("%spinnedRegs=", separator);
+            printRegMaskInt(ig->igPinnedRegs);
+            emitDispRegSet(ig->igPinnedRegs);
+            separator = ", ";
+        }
+
 #if FEATURE_LOOP_ALIGN
         if (ig->igLoopBackEdge != nullptr)
         {
@@ -4255,7 +4305,6 @@ void emitter::emitDispIG(insGroup* ig, bool displayFunc, bool displayInstruction
                 separator = ", ";
             }
         }
-
         emitDispIGflags(ig->igFlags);
 
         if (displayLocation)
@@ -7016,6 +7065,7 @@ unsigned emitter::emitEndCodeGen(Compiler*             comp,
     debugPrevRegPtrDsc = nullptr;
 #endif
     emitThisGCrefRegs = emitThisByrefRegs = RBM_NONE;
+    emitThisPinnedRegs                    = RBM_NONE;
     emitThisGCrefVset                     = true;
 
 #ifdef DEBUG
@@ -7374,6 +7424,7 @@ unsigned emitter::emitEndCodeGen(Compiler*             comp,
                     emitUpdateLiveGCregs(GCT_BYREF, byrefRegs, cp);
                 }
             }
+            emitUpdateLivePinnedRegs(ig->igPinnedRegs, cp);
 #ifdef DEBUG
             if (EMIT_GC_VERBOSE || m_compiler->opts.disasmWithGC)
             {
@@ -8893,6 +8944,20 @@ void emitter::emitGCvarLiveSet(int offs, GCtype gcType, BYTE* addr, ssize_t disp
     {
         desc->vpdVarNum |= byref_OFFSET_FLAG;
     }
+    if (m_compiler->lvaEnregPinnedCount != 0)
+    {
+        VarSetOps::Iter iter(m_compiler, codeGen->gcInfo.gcTrkStkPtrLcls);
+        unsigned        index;
+        while (iter.NextElem(&index))
+        {
+            LclVarDsc* dsc = m_compiler->lvaGetDescByTrackedIndex(index);
+            if (dsc->lvEnregPinned && (dsc->GetStackOffset() == offs))
+            {
+                desc->vpdVarNum |= pinned_OFFSET_FLAG;
+                break;
+            }
+        }
+    }
 
     /* Append the new entry to the end of the list */
     if (codeGen->gcInfo.gcVarPtrLast == nullptr)
@@ -9111,8 +9176,9 @@ void emitter::emitRecordGCcall(BYTE* codePos, unsigned char callInstrSize)
 #endif
     call->cdNext = nullptr;
 
-    call->cdGCrefRegs = (regMaskSmall)emitThisGCrefRegs;
-    call->cdByrefRegs = (regMaskSmall)emitThisByrefRegs;
+    call->cdGCrefRegs  = (regMaskSmall)emitThisGCrefRegs;
+    call->cdByrefRegs  = (regMaskSmall)emitThisByrefRegs;
+    call->cdPinnedRegs = (regMaskSmall)emitThisPinnedRegs;
 
 #if EMIT_TRACK_STACK_DEPTH
 #ifndef UNIX_AMD64_ABI
@@ -9247,6 +9313,7 @@ void emitter::emitUpdateLiveGCregs(GCtype gcType, regMaskTP regs, BYTE* addr)
     {
         emitThisYYrefRegs &= ~regs; // Kill the regs from the other GC type (if live)
         emitThisXXrefRegs = regs;   // Mark them as live in the requested GC type
+        emitThisPinnedRegs &= emitThisByrefRegs;
     }
 
     // The 2 GC reg masks can't be overlapping
@@ -9259,6 +9326,32 @@ void emitter::emitUpdateLiveGCregs(GCtype gcType, regMaskTP regs, BYTE* addr)
  *
  *  Record the fact that the given register now contains a live GC ref.
  */
+
+//------------------------------------------------------------------------
+// emitUpdateLivePinnedRegs: Change pinning without changing a byref's value.
+//
+void emitter::emitUpdateLivePinnedRegs(regMaskTP regs, BYTE* addr)
+{
+#if EMIT_GENERATE_GCINFO && HAS_FIXED_REGISTER_SET
+    assert((regs & ~emitThisByrefRegs) == RBM_NONE);
+    regMaskTP changed = regs ^ emitThisPinnedRegs;
+    while (changed != RBM_NONE)
+    {
+        regMaskTP bit = genFindLowestBit(changed);
+        assert((emitThisByrefRegs & bit) != RBM_NONE);
+        if (emitFullGCinfo)
+        {
+            emitGCregDeadSet(GCT_BYREF, bit, addr);
+            emitThisByrefRegs &= ~bit;
+            emitThisPinnedRegs = (emitThisPinnedRegs & ~bit) | (regs & bit);
+            emitGCregLiveSet(GCT_BYREF, bit, addr, false);
+            emitThisByrefRegs |= bit;
+        }
+        changed &= ~bit;
+    }
+    emitThisPinnedRegs = regs;
+#endif
+}
 
 void emitter::emitGCregLiveSet(GCtype gcType, regMaskTP regMask, BYTE* addr, bool isThis)
 {
@@ -9284,6 +9377,7 @@ void emitter::emitGCregLiveSet(GCtype gcType, regMaskTP regMask, BYTE* addr, boo
     regPtrNext->rpdIsThis          = isThis;
     regPtrNext->rpdCompiler.rpdAdd = (regMaskSmall)regMask;
     regPtrNext->rpdCompiler.rpdDel = 0;
+    regPtrNext->rpdPinnedMask      = (regMaskSmall)(emitThisPinnedRegs & regMask);
 }
 
 /*****************************************************************************
@@ -9314,6 +9408,8 @@ void emitter::emitGCregDeadSet(GCtype gcType, regMaskTP regMask, BYTE* addr)
     regPtrNext->rpdArg             = false;
     regPtrNext->rpdCompiler.rpdAdd = 0;
     regPtrNext->rpdCompiler.rpdDel = (regMaskSmall)regMask;
+    regPtrNext->rpdPinnedMask      = (regMaskSmall)(emitThisPinnedRegs & regMask);
+    emitThisPinnedRegs &= ~regMask;
 }
 
 //------------------------------------------------------------------------
@@ -9684,6 +9780,7 @@ void emitter::emitGCregDeadUpdMask(regMaskTP regs, BYTE* addr)
 
         emitThisByrefRegs &= ~byrefRegs;
     }
+    emitThisPinnedRegs &= emitThisByrefRegs;
 #endif // EMIT_GENERATE_GCINFO && HAS_FIXED_REGISTER_SET
 }
 
@@ -9725,6 +9822,7 @@ void emitter::emitGCregDeadUpd(regNumber reg, BYTE* addr)
 
         emitThisByrefRegs &= ~regMask;
     }
+    emitThisPinnedRegs &= emitThisByrefRegs;
 #endif // EMIT_GENERATE_GCINFO && HAS_FIXED_REGISTER_SET
 }
 
@@ -9952,10 +10050,11 @@ void emitter::emitInitIG(insGroup* ig)
        sure we act the same in non-DEBUG builds.
     */
 
-    ig->igData   = nullptr;
-    ig->igSize   = 0;
-    ig->igGCregs = RBM_NONE;
-    ig->igInsCnt = 0;
+    ig->igData       = nullptr;
+    ig->igSize       = 0;
+    ig->igGCregs     = RBM_NONE;
+    ig->igPinnedRegs = RBM_NONE;
+    ig->igInsCnt     = 0;
 
 #if EMIT_BACKWARDS_NAVIGATION
     ig->igLastIns = nullptr;
@@ -10017,8 +10116,9 @@ void emitter::emitNxtIG(bool extend)
     if (!extend)
     {
         VarSetOps::Assign(m_compiler, emitInitGCrefVars, emitThisGCrefVars);
-        emitInitGCrefRegs = emitThisGCrefRegs;
-        emitInitByrefRegs = emitThisByrefRegs;
+        emitInitGCrefRegs  = emitThisGCrefRegs;
+        emitInitByrefRegs  = emitThisByrefRegs;
+        emitInitPinnedRegs = emitThisPinnedRegs;
     }
 
     /* Start generating the new group */
@@ -10448,11 +10548,12 @@ void emitter::emitStackPopLargeStk(BYTE* addr, bool isCall, unsigned char callIn
         regPtrNext->rpdCallInstrSize = callInstrSize;
     }
 #endif
-    regPtrNext->rpdCallGCrefRegs = gcrefRegs;
-    regPtrNext->rpdCallByrefRegs = byrefRegs;
-    regPtrNext->rpdArg           = true;
-    regPtrNext->rpdArgType       = (unsigned short)GCInfo::rpdARG_POP;
-    regPtrNext->rpdPtrArg        = argRecCnt.Value();
+    regPtrNext->rpdCallGCrefRegs  = gcrefRegs;
+    regPtrNext->rpdCallByrefRegs  = byrefRegs;
+    regPtrNext->rpdCallPinnedRegs = emitThisPinnedRegs.GetIntRegSet() >> REG_INT_FIRST;
+    regPtrNext->rpdArg            = true;
+    regPtrNext->rpdArgType        = (unsigned short)GCInfo::rpdARG_POP;
+    regPtrNext->rpdPtrArg         = argRecCnt.Value();
 #endif // EMIT_GENERATE_GCINFO
 }
 

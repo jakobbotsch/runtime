@@ -440,7 +440,7 @@ void Liveness<TLiveness>::SelectTrackedLocals()
         // For example, the nulling of these will look like dead stores, but
         // these are actually observed by GC and important to keep.
         // Furthermore, x86 GC encoding does not support enregistering these.
-        if (varDsc->lvPinned)
+        if (varDsc->lvPinned && !(TLiveness::IsLIR && varDsc->lvEnregPinned))
         {
             isTracked = false;
         }
@@ -749,6 +749,7 @@ void Liveness<TLiveness>::PerNodeLocalVarLiveness(GenTree* tree)
             break;
 
         case GT_STORE_LCL_VARS:
+        case GT_UNPIN:
         {
             GenTreeStoreLclVars* store = tree->AsStoreLclVars();
             for (unsigned i = 0; i < store->gtCount; i++)
@@ -945,7 +946,8 @@ template <typename TOccurrence>
 void Liveness<TLiveness>::MarkUseDef(const TOccurrence& occurrence)
 {
     GenTree* tree = occurrence.GetNode();
-    assert((tree->OperIsLocal() && !tree->OperIs(GT_PHI_ARG)) || tree->OperIs(GT_LCL_ADDR, GT_STORE_LCL_VARS));
+    assert((tree->OperIsLocal() && !tree->OperIs(GT_PHI_ARG)) ||
+           tree->OperIs(GT_LCL_ADDR, GT_STORE_LCL_VARS, GT_UNPIN));
 
     const unsigned   lclNum = occurrence.GetLclNum();
     LclVarDsc* const varDsc = m_compiler->lvaGetDesc(lclNum);
@@ -977,7 +979,7 @@ void Liveness<TLiveness>::MarkUseDef(const TOccurrence& occurrence)
             // If this is an enregisterable variable that is not marked doNotEnregister and not defined via address,
             // we should only see direct references (not ADDRs).
             assert(varDsc->lvDoNotEnregister || varDsc->lvDefinedViaAddress ||
-                   tree->OperIs(GT_LCL_VAR, GT_STORE_LCL_VAR, GT_STORE_LCL_VARS));
+                   tree->OperIs(GT_LCL_VAR, GT_STORE_LCL_VAR, GT_STORE_LCL_VARS, GT_UNPIN));
         }
 
         if (isUse && !VarSetOps::IsMember(m_compiler, m_curDefSet, varDsc->lvVarIndex))
@@ -1656,7 +1658,7 @@ void Liveness<TLiveness>::ComputeLife(VARSET_TP&           life,
         bool       storeRemoved = false;
         LclVarDsc* varDsc       = nullptr;
 
-        if (tree->OperIs(GT_STORE_LCL_VARS))
+        if (tree->OperIs(GT_STORE_LCL_VARS, GT_UNPIN))
         {
             ComputeLifeLocal(life, keepAliveVars, tree);
         }
@@ -1826,7 +1828,7 @@ GenTreeLclVarCommon* Liveness<TLiveness>::ComputeLifeCall(VARSET_TP&       life,
 template <typename TLiveness>
 bool Liveness<TLiveness>::ComputeLifeLocal(VARSET_TP& life, VARSET_VALARG_TP keepAliveVars, GenTree* lclVarNode)
 {
-    if (lclVarNode->OperIs(GT_STORE_LCL_VARS))
+    if (lclVarNode->OperIs(GT_STORE_LCL_VARS, GT_UNPIN))
     {
         // Process destinations in reverse definition order so the last definition of a repeated local
         // sees its live-out state, and earlier overwritten definitions are marked GTF_VAR_DEATH.
@@ -2507,9 +2509,10 @@ void Liveness<TLiveness>::ComputeLifeLIR(VARSET_TP& life, BasicBlock* block, VAR
                 break;
 
             case GT_STORE_LCL_VARS:
+            case GT_UNPIN:
             {
                 bool allDead = ComputeLifeLocal(life, keepAliveVars, node);
-                if (TLiveness::EliminateDeadCode && allDead)
+                if (TLiveness::EliminateDeadCode && allDead && !node->OperIs(GT_UNPIN))
                 {
                     node->Data()->SetUnusedValue();
                     blockRange.Remove(node);

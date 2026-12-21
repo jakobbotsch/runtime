@@ -933,6 +933,7 @@ RELEASE_CONFIG_METHODSET(WasmPerformanceInstrumentation, "WasmPerformanceInstrum
 
 // Allow to enregister locals with struct type.
 RELEASE_CONFIG_INTEGER(JitEnregStructLocals, "JitEnregStructLocals", 1)
+RELEASE_CONFIG_INTEGER(JitEnregPinnedLocals, "JitEnregPinnedLocals", 1)
 
 #undef CONFIG_INTEGER
 #undef CONFIG_STRING

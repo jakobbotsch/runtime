@@ -125,7 +125,7 @@ XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX
 //
 void lsraAssignRegToTree(GenTree* tree, regNumber reg, unsigned regIdx)
 {
-    if (tree->OperIs(GT_STORE_LCL_VARS))
+    if (tree->OperIs(GT_STORE_LCL_VARS, GT_UNPIN))
     {
         tree->AsStoreLclVars()->GetDestination(regIdx).RegNum = static_cast<regNumberSmall>(reg);
         return;
@@ -6924,7 +6924,7 @@ void LinearScan::updatePreviousInterval(RegRecord* reg, Interval* interval ARM_A
 //
 void LinearScan::writeLocalReg(GenTree* node, unsigned varNum, regNumber reg, unsigned index)
 {
-    if (node->OperIs(GT_STORE_LCL_VARS))
+    if (node->OperIs(GT_STORE_LCL_VARS, GT_UNPIN))
     {
         GenTreeStoreLclVars::Destination& def = node->AsStoreLclVars()->GetDestination(index);
         assert(def.LclNum == varNum);
@@ -7001,7 +7001,7 @@ void LinearScan::resolveLocalRef(BasicBlock* block, GenTree* treeNode, RefPositi
     GenTreeFlags  unusedFlags   = GTF_EMPTY;
     GenTreeFlags& nodeFlags =
         treeNode == nullptr ? unusedFlags
-        : treeNode->OperIs(GT_STORE_LCL_VARS)
+        : treeNode->OperIs(GT_STORE_LCL_VARS, GT_UNPIN)
             ? treeNode->AsStoreLclVars()->GetDestination(currentRefPosition->getMultiRegIdx()).Flags
             : treeNode->gtFlags;
 
@@ -8133,7 +8133,8 @@ void LinearScan::resolveRegisters()
             {
                 writeRegisters(currentRefPosition, treeNode);
 
-                if (localVarsEnregistered && treeNode->OperIs(GT_LCL_VAR, GT_STORE_LCL_VAR, GT_STORE_LCL_VARS) &&
+                if (localVarsEnregistered &&
+                    treeNode->OperIs(GT_LCL_VAR, GT_STORE_LCL_VAR, GT_STORE_LCL_VARS, GT_UNPIN) &&
                     currentRefPosition->getInterval()->isLocalVar)
                 {
                     resolveLocalRef(block, treeNode, currentRefPosition);

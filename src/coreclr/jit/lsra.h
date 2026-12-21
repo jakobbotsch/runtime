@@ -2019,6 +2019,7 @@ private:
     void BuildStoreLocDef(GenTree* storeLoc, LclVarDsc* varDsc, RefPosition* singleUseRef, int index);
     int  BuildMultiRegStoreLoc(GenTreeLclVar* storeLoc);
     int  BuildStoreLclVars(GenTreeStoreLclVars* store);
+    int  BuildUnpin(GenTreeStoreLclVars* unpin);
     int  BuildStoreLoc(GenTreeLclVarCommon* tree);
     int  BuildIndir(GenTreeIndir* indirTree);
     int  BuildGCWriteBarrier(GenTree* tree);

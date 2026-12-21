@@ -2000,6 +2000,10 @@ void CodeGen::genCodeForTreeNode(GenTree* treeNode)
             genStoreLclVars(treeNode->AsStoreLclVars());
             break;
 
+        case GT_UNPIN:
+            genUnpin(treeNode->AsStoreLclVars());
+            break;
+
         case GT_RETFILT:
         case GT_RETURN:
             genReturn(treeNode);
