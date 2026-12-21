@@ -90,6 +90,21 @@ class CodeGenInterface
     friend class emitter;
 
 public:
+    struct PinnedRegRange
+    {
+        PinnedRegRange* Next = nullptr;
+        emitLocation    Start;
+        emitLocation    End;
+        regNumber       Reg;
+        unsigned        StartOffset;
+        unsigned        EndOffset;
+    };
+
+    PinnedRegRange* genGetPinnedRegRanges() const
+    {
+        return genPinnedRegRanges;
+    }
+
     CodeGenInterface(Compiler* theCompiler);
     virtual void genGenerateCode(void** codePtr, uint32_t* nativeSizeOfCode) = 0;
 
@@ -187,6 +202,8 @@ public:
     NodeInternalRegisters internalRegisters;
 
 protected:
+    PinnedRegRange* genPinnedRegRanges = nullptr;
+
     Compiler* m_compiler;
     bool      m_genAlignLoops;
 

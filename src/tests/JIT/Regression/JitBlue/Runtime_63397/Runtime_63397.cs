@@ -74,6 +74,29 @@ public static unsafe class Runtime_63397
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void BChecked(void* pointer, ref byte value)
+    {
+        B(pointer);
+        Assert.Equal(73, value);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void BranchJoin(ref byte value, bool branch)
+    {
+        fixed (byte* pointer = &value)
+        {
+            if (branch)
+            {
+                object keepAlive = new object();
+                BChecked(pointer, ref value);
+                GC.KeepAlive(keepAlive);
+            }
+
+            B(pointer);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void ArrayFallback(byte[] array)
     {
         fixed (byte* pointer = array)
@@ -104,6 +127,9 @@ public static unsafe class Runtime_63397
         Nested(ref first[16], ref second[16]);
         Assert.Equal(73, first[16]);
         Assert.Equal(73, second[16]);
+        first[16] = 0;
+        BranchJoin(ref first[16], earlyReturn);
+        Assert.Equal(73, first[16]);
         ArrayFallback(second);
         Assert.Equal(73, second[0]);
     }

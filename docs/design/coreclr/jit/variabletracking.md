@@ -263,19 +263,33 @@ an always-dead numbered local definition. Returns may also require `GT_UNPIN`,
 including on active incoming edges of a shared constant return.
 
 Pinning belongs to the local's current home, not to temporary copies.
-Intervals may split: register homes carry a pinned register qualifier and
-tracked stack homes carry `pinned_OFFSET_FLAG`. Code generation commits home
-changes and unpins at instruction-group boundaries so lazy emitter GC
-tracking cannot leave gaps or extend a pin past `GT_UNPIN`. If allocation
-falls back to an untracked stack home, `GT_UNPIN` emits the original zero store.
+Intervals may split: code generation records register-home pin ranges using
+emitter locations, and tracked stack homes carry `pinned_OFFSET_FLAG`.
+Register ranges start after the defining instruction or unspill, or at block
+entry, and end at unpin, spill, death, or after the block's final instruction.
+When creating the next label appends GC-transition padding after a call,
+live-out ranges extend through that padding to cover the suspended return PC.
+Explicit unpin endpoints are not extended.
+The GC encoder splits ordinary byref reports at these boundaries and marks
+the intersections pinned, including when a byref report predates the pin.
+Register pins do not require instruction-group boundaries; stack-home changes
+still commit lazy emitter tracking at such boundaries. ARM64 pairing can replace
+a captured instruction, so captured locations are normalized after pairing.
+Constant byrefs must retain their GC type during materialization; for a
+multi-instruction ARM64 immediate, the byref becomes reportable only after
+the final instruction.
+If allocation falls back to an untracked stack home, `GT_UNPIN` emits the
+original zero store.
 For fully interruptible callers, a zero-code unpin immediately following a
 GC call needs a preceding NOP: a suspended caller is scanned at the call's
 return PC before the unpin has executed.
 
-In DEBUG builds, GC-info generation checks available IL-local debug home
-ranges against pinned GC lifetimes, including stack homes and call snapshots.
-These locals' debug ranges are not coalesced across instructions, preserving
-zero-code lifetime boundaries. This check does not cover compiler temporaries,
+In DEBUG builds, GC-info generation verifies that register pin ranges are
+covered by ordinary byref reports (or call snapshots for partially interruptible
+methods), independently of IL debug information. Available IL-local stack-home
+debug ranges are checked against pinned stack lifetimes too. These locals'
+debug ranges are not coalesced across instructions, preserving zero-code
+lifetime boundaries. The stack check does not cover compiler temporaries,
 inlined locals without debug ranges, or methods without debug information.
 
 Turning On Debug Info

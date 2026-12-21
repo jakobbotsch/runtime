@@ -1273,7 +1273,10 @@ protected:
     void genMultiRegStoreToLocal(GenTreeLclVar* lclNode);
     void genStoreLclVars(GenTreeStoreLclVars* store);
     void genUnpin(GenTreeStoreLclVars* unpin);
-    void genSyncPinnedLocals(bool forceBoundary = false);
+    void genSyncPinnedLocals(bool stackHomeChanged = false, bool endBlock = false, bool extendBlockEnd = false);
+    void genNormalizePinnedRegRanges();
+    PinnedRegRange*  genPinnedRegRangesLast = nullptr;
+    PinnedRegRange** genOpenPinnedRegRanges = nullptr;
 
     // Codegen for multi-register struct returns.
     bool isStructReturn(GenTree* treeNode);

@@ -164,6 +164,7 @@ public:
     }
 
     void CaptureLocation(emitter* emit);
+    void NormalizeAfterRemovedInstruction(emitter* emit);
     void SetLocation(insGroup* _ig, unsigned _codePos);
     void SetLocation(emitLocation newLocation);
 
@@ -250,7 +251,6 @@ struct insPlaceholderGroupData
     VARSET_TP               igPhInitGCrefVars;
     regMaskTP               igPhInitGCrefRegs;
     regMaskTP               igPhInitByrefRegs;
-    regMaskTP               igPhInitPinnedRegs;
     VARSET_TP               igPhPrevGCrefVars;
     regMaskTP               igPhPrevGCrefRegs;
     regMaskTP               igPhPrevByrefRegs;
@@ -345,9 +345,8 @@ public:
 #endif                 // EMIT_TRACK_STACK_DEPTH
 
 #if REGMASK_BITS <= 32
-    regMaskSmall igGCregs;     // set of registers with live GC refs
-#endif                         // REGMASK_BITS <= 32
-    regMaskSmall igPinnedRegs; // Pinned local homes at the start of this group.
+    regMaskSmall igGCregs; // set of registers with live GC refs
+#endif                     // REGMASK_BITS <= 32
 
     unsigned char igInsCnt; // # of instructions  in this group
 
@@ -2628,6 +2627,7 @@ protected:
     void       emitDispGCVarDelta();
     void       emitDispRegPtrListDelta();
     void       emitDispGCInfoDelta();
+    void       emitDispPinnedRegDelta(insGroup* ig, unsigned insNum);
 
     void emitDispIGflags(unsigned flags);
     void emitDispIG(insGroup* ig,
@@ -3031,7 +3031,6 @@ private:
     VARSET_TP emitInitGCrefVars;
     regMaskTP emitInitGCrefRegs;
     regMaskTP emitInitByrefRegs;
-    regMaskTP emitInitPinnedRegs = RBM_NONE;
 
     // If this is set, we ignore comparing emitPrev* and emitInit* to determine
     // whether to save GC state (to save space in the IG), and always save it.
@@ -3059,8 +3058,6 @@ private:
     VARSET_TP emitThisGCrefVars;
     regMaskTP emitThisGCrefRegs; // Current set of registers holding GC references
     regMaskTP emitThisByrefRegs; // Current set of registers holding BYREF references
-    regMaskTP emitThisPinnedRegs = RBM_NONE;
-    void      emitUpdateLivePinnedRegs(regMaskTP regs, BYTE* addr);
 
     bool emitThisGCrefVset; // Is "emitThisGCrefVars" up to date?
 
@@ -3228,7 +3225,8 @@ private:
     void* emitAddLabel(VARSET_VALARG_TP GCvars,
                        regMaskTP        gcrefRegs,
                        regMaskTP        byrefRegs,
-                       BasicBlock*      prevBlock = nullptr);
+                       BasicBlock*      prevBlock                = nullptr,
+                       bool*            addedGCTransitionPadding = nullptr);
 
     // Same as above, except the label is added and is conceptually "inline" in
     // the current block. Thus it extends the previous block and the emitter

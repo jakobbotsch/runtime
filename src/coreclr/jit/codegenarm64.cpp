@@ -1609,9 +1609,16 @@ void CodeGen::instGen_Set_Reg_To_Imm(emitAttr       size,
     // reg cannot be a FP register
     assert(!genIsValidFloatReg(reg));
 
+    bool hasEnregPinned = m_compiler->lvaEnregPinnedCount != 0;
     if (!m_compiler->opts.compReloc)
     {
-        size = EA_SIZE(size); // Strip any Reloc flags from size if we aren't doing relocs
+        emitAttr gcType = EA_ATTR(size & (EA_GCREF_FLG | EA_BYREF_FLG));
+        size            = EA_SIZE(size);
+        if (hasEnregPinned)
+        {
+            // Elided pin stores need the constant's ordinary byref birth.
+            size = EA_SET_FLG(size, gcType);
+        }
     }
 
     if (EA_IS_RELOC(size))
@@ -1643,22 +1650,24 @@ void CodeGen::instGen_Set_Reg_To_Imm(emitAttr       size,
             // with ones
 
             // Determine whether movn or movz will require the fewest instructions to populate the immediate
-            int preferMovn = 0;
+            unsigned movnCount = 0;
+            unsigned movzCount = 0;
 
             for (int i = (immSize == EA_8BYTE) ? 48 : 16; i >= 0; i -= 16)
             {
-                if (uint16_t(imm >> i) == 0xffff)
-                    ++preferMovn; // a single movk 0xffff could be skipped if movn was used
-                else if (uint16_t(imm >> i) == 0x0000)
-                    --preferMovn; // a single movk 0 could be skipped if movz was used
+                uint16_t halfword = uint16_t(imm >> i);
+                movnCount += halfword != 0xffff;
+                movzCount += halfword != 0;
             }
 
             // Select the first instruction.  Any additional instruction will use movk
-            instruction ins = (preferMovn > 0) ? INS_movn : INS_movz;
+            bool        preferMovn = movnCount < movzCount;
+            instruction ins        = preferMovn ? INS_movn : INS_movz;
+            unsigned    remaining  = preferMovn ? movnCount : movzCount;
 
             // Initial movz or movn will fill the remaining bytes with the skipVal
             // This can allow skipping filling a halfword
-            uint16_t skipVal = (preferMovn > 0) ? 0xffff : 0;
+            uint16_t skipVal = preferMovn ? 0xffff : 0;
 
             unsigned bits = (immSize == EA_8BYTE) ? 64 : 32;
 
@@ -1676,7 +1685,9 @@ void CodeGen::instGen_Set_Reg_To_Imm(emitAttr       size,
                         imm16 = ~imm16;
                     }
 
-                    GetEmitter()->emitIns_R_I_I(ins, size, reg, imm16, i,
+                    // Pin ranges need a root only after the entire pointer is materialized.
+                    emitAttr attr = ((--remaining == 0) || !hasEnregPinned) ? size : immSize;
+                    GetEmitter()->emitIns_R_I_I(ins, attr, reg, imm16, i,
                                                 INS_OPTS_LSL DEBUGARG(i == 0 ? targetHandle : 0)
                                                     DEBUGARG(i == 0 ? gtFlags : GTF_EMPTY));
 

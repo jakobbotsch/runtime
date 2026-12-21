@@ -2423,6 +2423,8 @@ void CodeGen::genGenerateMachineCode()
 //
 void CodeGen::genEmitMachineCode()
 {
+    genNormalizePinnedRegRanges();
+
     /* Compute the size of the code sections that we are going to ask the VM
        to allocate. Note that this might not be precisely the size of the
        code we emit, though it's fatal if we emit more code than the size we

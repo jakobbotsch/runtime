@@ -250,9 +250,8 @@ void CodeGen::genCodeForBlock(BasicBlock* block)
     // Figure out which registers hold variables on entry to this block
 
     regSet.ClearMaskVars();
-    gcInfo.gcRegGCrefSetCur  = RBM_NONE;
-    gcInfo.gcRegByrefSetCur  = RBM_NONE;
-    gcInfo.gcRegPinnedSetCur = RBM_NONE;
+    gcInfo.gcRegGCrefSetCur = RBM_NONE;
+    gcInfo.gcRegByrefSetCur = RBM_NONE;
 
     m_compiler->m_regAlloc->recordVarLocationsAtStartOfBB(block);
 
@@ -289,10 +288,6 @@ void CodeGen::genCodeForBlock(BasicBlock* block)
             else if (varDsc->lvType == TYP_BYREF)
             {
                 newRegByrefSet |= varDsc->lvRegMask();
-                if (varDsc->lvEnregPinned)
-                {
-                    gcInfo.gcRegPinnedSetCur |= varDsc->lvRegMask();
-                }
             }
             if (!varDsc->IsAlwaysAliveInMemory())
             {
@@ -410,13 +405,16 @@ void CodeGen::genCodeForBlock(BasicBlock* block)
     }
 #endif
 
+    bool addedGCTransitionPadding = false;
     if (needLabel)
     {
         // Mark a label and update the current set of live GC refs
 
-        block->bbEmitCookie = GetEmitter()->emitAddLabel(gcInfo.gcVarPtrSetCur, gcInfo.gcRegGCrefSetCur,
-                                                         gcInfo.gcRegByrefSetCur, block->Prev());
+        block->bbEmitCookie =
+            GetEmitter()->emitAddLabel(gcInfo.gcVarPtrSetCur, gcInfo.gcRegGCrefSetCur, gcInfo.gcRegByrefSetCur,
+                                       block->Prev(), &addedGCTransitionPadding);
     }
+    genSyncPinnedLocals(false, false, addedGCTransitionPadding);
 
     if (block->IsFirstColdBlock(m_compiler))
     {
@@ -560,8 +558,9 @@ void CodeGen::genCodeForBlock(BasicBlock* block)
         {
             genConsumeReg(node);
         }
-        bool pinDef = node->OperIs(GT_STORE_LCL_VAR) && m_compiler->lvaGetDesc(node->AsLclVar())->lvEnregPinned;
-        genSyncPinnedLocals(pinDef);
+        bool stackPinDef = node->OperIs(GT_STORE_LCL_VAR) && m_compiler->lvaGetDesc(node->AsLclVar())->lvEnregPinned &&
+                           !m_compiler->lvaGetDesc(node->AsLclVar())->lvIsInReg();
+        genSyncPinnedLocals(stackPinDef);
     } // end for each node in block
 
 #ifdef DEBUG
@@ -705,6 +704,7 @@ void CodeGen::genCodeForBlock(BasicBlock* block)
     noway_assert(genStackLevel == 0);
 
     genEmitEndBlock(block);
+    genSyncPinnedLocals(false, true);
     JITDUMPEXEC(varLiveKeeper->dumpBlockVariableLiveRanges(block));
     m_compiler->compCurBB = nullptr;
 }
@@ -2179,44 +2179,103 @@ void CodeGen::genProduceReg(GenTree* tree)
 }
 
 //------------------------------------------------------------------------
-// genSyncPinnedLocals: Commit changes of pinned local homes to the emitter.
+// genSyncPinnedLocals: Record pin lifetimes independently of emitter GC tracking.
 //
 // Arguments:
-//    forceBoundary - Also commit a stack-home birth, move, or lifetime end.
+//    stackHomeChanged - Commit a stack-home birth, move, or lifetime end.
+//    endBlock - Close register ranges after this block's last instruction.
+//    extendBlockEnd - Include padding appended by the next block's label.
 //
 // Notes:
-//    Instruction GC attributes describe ordinary byrefs. A boundary immediately
-//    after a home-changing instruction makes its pinning state effective at the
-//    same native offset, without pinning copies used as temporary values.
+//    Only stack homes need instruction-group boundaries. Register qualifiers
+//    are applied to ordinary byref reports by the GC encoder.
 //
-void CodeGen::genSyncPinnedLocals(bool forceBoundary)
+void CodeGen::genSyncPinnedLocals(bool stackHomeChanged, bool endBlock, bool extendBlockEnd)
 {
 #if defined(TARGET_AMD64) || defined(TARGET_ARM64)
     if (m_compiler->lvaEnregPinnedCount == 0)
     {
         return;
     }
-
-    regMaskTP       pinnedRegs = RBM_NONE;
-    VarSetOps::Iter iter(m_compiler, m_compiler->compCurLife);
-    unsigned        index;
-    while (iter.NextElem(&index))
+    if (genOpenPinnedRegRanges == nullptr)
     {
-        LclVarDsc* dsc = m_compiler->lvaGetDescByTrackedIndex(index);
-        if (dsc->lvEnregPinned && dsc->lvIsInReg())
+        genOpenPinnedRegRanges = new (m_compiler, CMK_GC) PinnedRegRange*[REG_INT_LAST + 1]();
+    }
+
+    regMaskTP pinnedRegs = RBM_NONE;
+    if (!endBlock)
+    {
+        VarSetOps::Iter iter(m_compiler, m_compiler->compCurLife);
+        unsigned        index;
+        while (iter.NextElem(&index))
         {
-            pinnedRegs |= dsc->lvRegMask();
+            LclVarDsc* dsc = m_compiler->lvaGetDescByTrackedIndex(index);
+            if (dsc->lvEnregPinned && dsc->lvIsInReg())
+            {
+                pinnedRegs |= dsc->lvRegMask();
+            }
         }
     }
 
-    if (forceBoundary || (pinnedRegs != gcInfo.gcRegPinnedSetCur) ||
-        ((pinnedRegs & ~gcInfo.gcRegByrefSetCur) != RBM_NONE))
+    gcInfo.gcMarkRegSetByref(pinnedRegs);
+
+    for (unsigned reg = REG_INT_FIRST; reg <= REG_INT_LAST; reg++)
     {
-        gcInfo.gcRegPinnedSetCur = pinnedRegs;
-        gcInfo.gcMarkRegSetByref(pinnedRegs);
+        PinnedRegRange*& open = genOpenPinnedRegRanges[reg];
+        if ((open != nullptr) && open->End.Valid())
+        {
+            // A label can append a NOP after a call in the previous block.
+            // Its return PC still needs that block's live-out pins.
+            if (extendBlockEnd)
+            {
+                open->End.CaptureLocation(GetEmitter());
+            }
+            open = nullptr;
+        }
+        bool pinned = (pinnedRegs & genRegMask(static_cast<regNumber>(reg))) != RBM_NONE;
+        if ((open != nullptr) && !pinned)
+        {
+            open->End.CaptureLocation(GetEmitter());
+            if (!endBlock)
+            {
+                open = nullptr;
+            }
+        }
+        else if ((open == nullptr) && pinned)
+        {
+            open      = new (m_compiler, CMK_GC) PinnedRegRange;
+            open->Reg = static_cast<regNumber>(reg);
+            open->Start.CaptureLocation(GetEmitter());
+            if (genPinnedRegRangesLast == nullptr)
+            {
+                genPinnedRegRanges = open;
+            }
+            else
+            {
+                genPinnedRegRangesLast->Next = open;
+            }
+            genPinnedRegRangesLast = open;
+        }
+    }
+
+    if (stackHomeChanged)
+    {
         genDefineTempLabel(genCreateTempLabel());
     }
 #endif
+}
+
+//------------------------------------------------------------------------
+// genNormalizePinnedRegRanges: Repair locations following ARM64 pairing.
+//
+void CodeGen::genNormalizePinnedRegRanges()
+{
+    for (PinnedRegRange* range = genPinnedRegRanges; range != nullptr; range = range->Next)
+    {
+        assert(range->End.Valid());
+        range->Start.NormalizeAfterRemovedInstruction(GetEmitter());
+        range->End.NormalizeAfterRemovedInstruction(GetEmitter());
+    }
 }
 
 #ifndef TARGET_WASMARCH
@@ -2225,8 +2284,9 @@ void CodeGen::genSyncPinnedLocals(bool forceBoundary)
 //
 void CodeGen::genUnpin(GenTreeStoreLclVars* unpin)
 {
-    unsigned   num = unpin->GetDestination(0).LclNum;
-    LclVarDsc* dsc = m_compiler->lvaGetDesc(num);
+    unsigned   num       = unpin->GetDestination(0).LclNum;
+    LclVarDsc* dsc       = m_compiler->lvaGetDesc(num);
+    bool       stackHome = !dsc->lvIsInReg();
     if (dsc->lvIsRegCandidate() && GetInterruptible() && GetEmitter()->emitLastInsIsCallWithGC())
     {
         // A suspended caller is scanned at the return PC. Keep the pin live
@@ -2245,7 +2305,7 @@ void CodeGen::genUnpin(GenTreeStoreLclVars* unpin)
         unreached();
 #endif
     }
-    genSyncPinnedLocals(true);
+    genSyncPinnedLocals(stackHome);
 }
 
 // transfer gc/byref status of src reg to dst reg

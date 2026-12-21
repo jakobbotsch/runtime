@@ -112,9 +112,8 @@ public:
     //  values.
     //
 
-    regMaskTP gcRegGCrefSetCur;             // current regs holding GCrefs
-    regMaskTP gcRegByrefSetCur;             // current regs holding Byrefs
-    regMaskTP gcRegPinnedSetCur = RBM_NONE; // Pinned local homes, not temporary copies.
+    regMaskTP gcRegGCrefSetCur; // current regs holding GCrefs
+    regMaskTP gcRegByrefSetCur; // current regs holding Byrefs
 
     VARSET_TP gcTrkStkPtrLcls; // set of tracked stack ptr lcls (GCref and Byref) - no args
     VARSET_TP gcVarPtrSetCur;  // currently live part of "gcTrkStkPtrLcls"
@@ -155,11 +154,6 @@ public:
     {
         regPtrDsc* rpdNext; // next entry in the list
         unsigned   rpdOffs; // the offset of the instruction
-        union
-        {
-            regMaskSmall rpdPinnedMask = 0; // Pin qualifiers for register births and deaths.
-            unsigned     rpdCallPinnedRegs; // Call-site pin qualifiers, indexed from REG_INT_FIRST.
-        };
 
         union // 2-16 byte union (depending on architecture)
         {
@@ -243,6 +237,13 @@ public:
                                       regMaskSmall*  pPtrRegs,
                                       regMaskSmall   pinnedMask = 0);
 
+    void gcInfoRecordGCRegRange(GcInfoEncoder* gcInfoEncoder,
+                                MakeRegPtrMode mode,
+                                unsigned       start,
+                                unsigned       end,
+                                regMaskSmall   regs,
+                                regMaskSmall   byrefs);
+
     // regPtrDsc is also used to encode writes to the outgoing argument space (as if they were pushes)
     void gcInfoRecordGCStackArgLive(GcInfoEncoder* gcInfoEncoder, MakeRegPtrMode mode, regPtrDsc* genStackPtr);
 
@@ -294,7 +295,6 @@ public:
 
         regMaskSmall cdGCrefRegs;
         regMaskSmall cdByrefRegs;
-        regMaskSmall cdPinnedRegs;
     };
 
     CallDsc* gcCallDescList;
