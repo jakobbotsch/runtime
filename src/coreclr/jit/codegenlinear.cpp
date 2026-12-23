@@ -2101,37 +2101,32 @@ void CodeGen::genProduceMultiReg(GenTree* tree)
 
     const unsigned regCount = tree->GetMultiRegCount();
 
-    if ((tree->gtFlags & GTF_SPILL) != 0)
-    {
-        // The spill flag on a multi-reg node indicates that one or more of its registers need to
-        // be spilled. The per-register flags tell which ones.
-        for (unsigned i = 0; i < regCount; ++i)
-        {
-            GenTreeFlags flags = tree->GetRegSpillFlagByIdx(i);
-            if ((flags & GTF_SPILL) != 0)
-            {
-                regNumber reg = tree->GetRegByIndex(i);
-                regSet.rsSpillTree(reg, tree, i);
-                gcInfo.gcMarkRegSetNpt(genRegMask(reg));
-            }
-        }
-
-        tree->gtFlags |= GTF_SPILLED;
-        tree->gtFlags &= ~GTF_SPILL;
-        return;
-    }
-
     for (unsigned i = 0; i < regCount; ++i)
     {
+        regNumber reg  = tree->GetRegByIndex(i);
         var_types type = tree->GetRegTypeByIndex(i);
-        if (tree->IsRegUnusedByIdx(i))
+
+        if ((tree->GetRegSpillFlagByIdx(i) & GTF_SPILL) != 0)
+        {
+            assert(!tree->IsRegUnusedByIdx(i));
+            regSet.rsSpillTree(reg, tree, i);
+            type = TYP_INT;
+        }
+        else if (tree->IsRegUnusedByIdx(i))
         {
             // An unused register has no later reference, so LSRA never spills, copies or reloads it.
             // Clearing its GCness is all that a consume would do, so mark it as non-GC here instead.
             type = TYP_INT;
         }
 
-        gcInfo.gcMarkRegPtrVal(tree->GetRegByIndex(i), type);
+        gcInfo.gcMarkRegPtrVal(reg, type);
+    }
+
+    // The spill flag on a multi-reg node indicates that one or more of its registers were spilled.
+    if ((tree->gtFlags & GTF_SPILL) != 0)
+    {
+        tree->gtFlags |= GTF_SPILLED;
+        tree->gtFlags &= ~GTF_SPILL;
     }
 }
 #endif // HAS_FIXED_REGISTER_SET
