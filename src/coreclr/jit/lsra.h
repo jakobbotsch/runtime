@@ -1985,11 +1985,14 @@ private:
     int  BuildIndirUses(GenTreeIndir* indirTree, SingleTypeRegSet candidates = RBM_NONE);
     int  BuildAddrUses(GenTree* addr, SingleTypeRegSet candidates = RBM_NONE);
 
-    RefPosition* BuildDef(GenTree* tree, SingleTypeRegSet dstCandidates = RBM_NONE, int multiRegIdx = 0);
-    void         BuildDefs(GenTree* tree, int dstCount, SingleTypeRegSet dstCandidates = RBM_NONE);
-    int          BuildCallArgUses(GenTreeCall* call);
-    void         BuildCallDefs(GenTree* tree, int dstCount, regMaskTP dstCandidates);
-    void         BuildKills(GenTree* tree, regMaskTP killMask);
+    RefPosition* BuildDef(GenTree* tree, SingleTypeRegSet dstCandidates = RBM_NONE);
+    RefPosition* BuildMultiRegDef(GenTree* tree, SingleTypeRegSet dstCandidates, int multiRegIdx);
+    RefPosition* BuildDefCommon(
+        GenTree* tree, RegisterType type, SingleTypeRegSet dstCandidates, int multiRegIdx, bool isUnused);
+    void BuildDefs(GenTree* tree, int dstCount, SingleTypeRegSet dstCandidates = RBM_NONE);
+    int  BuildCallArgUses(GenTreeCall* call);
+    void BuildCallDefs(GenTree* tree, int dstCount, regMaskTP dstCandidates);
+    void BuildKills(GenTree* tree, regMaskTP killMask);
 #if defined(TARGET_ARMARCH) || defined(TARGET_RISCV64) || defined(TARGET_LOONGARCH64)
     void BuildDefWithKills(GenTree* tree, SingleTypeRegSet dstCandidates, regMaskTP killMask);
 #else
