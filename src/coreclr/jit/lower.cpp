@@ -8108,6 +8108,24 @@ bool Lowering::AreSourcesPossiblyModifiedLocals(GenTree* addr, GenTree* base, Ge
     }
 }
 
+static GenTree* GetPinnedAddressBase(Compiler* compiler, GenTree* node)
+{
+    if ((node == nullptr) || !node->OperIs(GT_CAST) || node->gtOverflow() || !node->TypeIs(TYP_I_IMPL) ||
+        (node->CastToType() != TYP_I_IMPL))
+    {
+        return nullptr;
+    }
+
+    GenTree* operand = node->AsCast()->CastOp();
+    if (!operand->OperIs(GT_LCL_VAR) || !operand->TypeIs(TYP_BYREF) ||
+        !compiler->lvaGetDesc(operand->AsLclVar())->lvEnregPinned)
+    {
+        return nullptr;
+    }
+
+    return operand;
+}
+
 //------------------------------------------------------------------------
 // TryCreateAddrMode: recognize trees which can be implemented using an
 //    addressing mode and transform them to a GT_LEA
@@ -8122,6 +8140,21 @@ bool Lowering::AreSourcesPossiblyModifiedLocals(GenTree* addr, GenTree* base, Ge
 //
 bool Lowering::TryCreateAddrMode(GenTree* addr, bool isContainable, GenTree* parent)
 {
+    if ((m_compiler->lvaEnregPinnedCount != 0) && parent->OperIs(GT_IND, GT_STOREIND))
+    {
+        GenTree* pinnedBase = GetPinnedAddressBase(m_compiler, addr);
+        if ((pinnedBase != nullptr) && !AreSourcesPossiblyModifiedLocals(parent, pinnedBase, nullptr))
+        {
+            assert(parent->AsIndir()->Addr() == addr);
+            parent->AsIndir()->SetAddr(pinnedBase);
+            pinnedBase->ClearContained();
+            pinnedBase->ClearRegOptional();
+            BlockRange().Remove(addr);
+            DEBUG_DESTROY_NODE(addr);
+            return false;
+        }
+    }
+
     if (!addr->OperIs(GT_ADD) || addr->gtOverflow())
     {
         return false;
@@ -8172,6 +8205,16 @@ bool Lowering::TryCreateAddrMode(GenTree* addr, bool isContainable, GenTree* par
                                                              &scale,     // scaling
                                                              &offset);   // displacement
 
+    GenTree* pinnedBase = nullptr;
+    if (doAddrMode && (m_compiler->lvaEnregPinnedCount != 0) && addr->TypeIs(TYP_I_IMPL))
+    {
+        pinnedBase = GetPinnedAddressBase(m_compiler, base);
+        if (pinnedBase != nullptr)
+        {
+            base = pinnedBase;
+        }
+    }
+
 #ifdef TARGET_ARM64
     if (parent->OperIsIndir() && parent->AsIndir()->IsVolatile())
     {
@@ -8190,7 +8233,7 @@ bool Lowering::TryCreateAddrMode(GenTree* addr, bool isContainable, GenTree* par
         scale = 1;
     }
 
-    if (!isContainable)
+    if (!isContainable && (pinnedBase == nullptr))
     {
         // this is just a reg-const add
         if (index == nullptr)
@@ -8254,6 +8297,10 @@ bool Lowering::TryCreateAddrMode(GenTree* addr, bool isContainable, GenTree* par
     if (base != nullptr)
     {
         base->ClearContained();
+        if (pinnedBase != nullptr)
+        {
+            base->ClearRegOptional();
+        }
     }
     if (index != nullptr)
     {
